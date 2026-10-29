@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Literal, Mapping
 import polars as pl
 from polars.plugins import register_plugin_function
 
-from ..element_count_error import validate_carbon_tolerance, validate_element_count_errors
+from ..element_count_error import validate_carbon_tolerance, validate_element_count_errors, validate_elemental_bounds
 
 from .._internal import (
     NUM_ELEMENTS,  # type: ignore
@@ -196,8 +196,8 @@ class MassDecomposerUtils:
             hetero_upper_a=16.7,
             hetero_upper_b=-0.29,
         ),
-        min_bounds: dict[str, int] | None = None,
-        max_bounds: dict[str, int] | None = None,
+        min_bounds: Mapping[str, int] | None = None,
+        max_bounds: Mapping[str, int] | None = None,
         *,
         minimum_element_count_error: Mapping[str, int] | None = None,
         maximum_element_count_error: Mapping[str, int] | None = None,
@@ -228,6 +228,7 @@ class MassDecomposerUtils:
             pl.Expr: Series of Array(Int32, 24) containing [min_counts..., max_counts...]
         """
         minimum, maximum = validate_element_count_errors(minimum_element_count_error, maximum_element_count_error)
+        min_bounds, max_bounds = validate_elemental_bounds(min_bounds, max_bounds)
         carbon_tolerance = validate_carbon_tolerance(carbon_tolerance)
         kwargs = {
             "ms1_mass_tolerance_ppm": ms1_mass_tolerance_ppm,

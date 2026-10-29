@@ -62,11 +62,17 @@ def test_convenience_source_resolution(tmp_path: Path, monkeypatch) -> None:
                 "factor": "NA",
                 "batch_order": 1,
             },
+            min_bounds={"Na": 1, "Br": 2},
+            max_bounds={"Cl": 4},
+            carbon_tolerance=2,
         ),
     )
     assert result == Path("result").resolve()
     assert captured["mzml_glob"] == str(source)
     assert captured["spectral_library_path"].name == "iibr_260708.parquet"
+    assert captured["min_bounds"] == {"Na": 1, "Br": 2}
+    assert captured["max_bounds"] == {"Cl": 4}
+    assert captured["carbon_tolerance"] == 2
 
 
 def test_package_workflow_import_does_not_import_experiments_or_pyplot() -> None:

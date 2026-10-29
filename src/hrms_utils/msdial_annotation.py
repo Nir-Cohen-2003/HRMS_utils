@@ -31,6 +31,7 @@ from hrms_utils.formats.msdial import (
 from hrms_utils.element_count_error import (
     validate_carbon_tolerance,
     validate_element_count_errors,
+    validate_elemental_bounds,
 )
 from hrms_utils.hrms_core import CalibratedIsotopicModel
 from hrms_utils.isotope_model import (
@@ -112,6 +113,15 @@ class MsdialAnnotationConfig:
     minimum_element_count_error: Mapping[str, int] | None = None
     maximum_element_count_error: Mapping[str, int] | None = None
     carbon_tolerance: int | float | None = None
+    min_bounds: Mapping[str, int] | None = None
+    max_bounds: Mapping[str, int] | None = None
+    precursor_mass_accuracy_ppm: float = 3.0
+    fragment_mass_accuracy_ppm: float = 5.0
+    normalized_fragment_mass_accuracy_ppm: float = 5.0
+    calibration_precursor_tolerance_ppm: float = 5.0
+    calibration_ms2_tolerance_ppm: float = 10.0
+    calibration_dot_product_threshold: float = 0.9
+    calibration_info_score_threshold: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -266,13 +276,60 @@ def _validate_output_safety(output: Path, inputs: ValidatedInputs) -> None:
         raise ValueError(f"Output path exists but is not a directory: {output}")
 
 
+def _validate_ppm_tolerance(name: str, value: float) -> None:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or value <= 0
+        or value > sys.float_info.max
+        or not math.isfinite(value)
+    ):
+        raise ValueError(f"{name} must be a finite positive number.")
+
+
+def _validate_calibration_score(name: str, value: float, *, maximum: float | None) -> None:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or value < 0
+        or (maximum is not None and value > maximum)
+        or value > sys.float_info.max
+        or not math.isfinite(value)
+    ):
+        allowed = "between 0 and 1" if maximum == 1.0 else "nonnegative"
+        raise ValueError(f"{name} must be finite and {allowed}.")
+
+
+def _validate_annotation_settings(config: MsdialAnnotationConfig) -> None:
+    for name in (
+        "precursor_mass_accuracy_ppm",
+        "fragment_mass_accuracy_ppm",
+        "normalized_fragment_mass_accuracy_ppm",
+        "calibration_precursor_tolerance_ppm",
+        "calibration_ms2_tolerance_ppm",
+    ):
+        _validate_ppm_tolerance(name, getattr(config, name))
+    _validate_calibration_score(
+        "calibration_dot_product_threshold",
+        config.calibration_dot_product_threshold,
+        maximum=1.0,
+    )
+    _validate_calibration_score(
+        "calibration_info_score_threshold",
+        config.calibration_info_score_threshold,
+        maximum=None,
+    )
+
+
 def _validate_inputs(config: MsdialAnnotationConfig) -> ValidatedInputs:
     _validate_polarity(config.polarity)
+    _validate_annotation_settings(config)
     _validate_error_bound_scale(config.calibrated_error_bound_scale)
     validate_element_count_errors(
         config.minimum_element_count_error, config.maximum_element_count_error
     )
     validate_carbon_tolerance(config.carbon_tolerance)
+    validate_elemental_bounds(config.min_bounds, config.max_bounds)
     if config.load_model_path is not None and config.save_model_path is not None:
         raise ValueError("--load-model and --save-model cannot be used together.")
     load_model_path = (
@@ -578,6 +635,8 @@ def main(config: MsdialAnnotationConfig) -> Path:
 def _run_workflow(
     config: MsdialAnnotationConfig, dependencies: _WorkflowDependencies
 ) -> Path:
+    min_bounds, max_bounds = validate_elemental_bounds(config.min_bounds, config.max_bounds)
+    config = replace(config, min_bounds=min_bounds, max_bounds=max_bounds)
     values = _validate_metadata_values(config.metadata_values)
     inputs = _validate_inputs(config)
     output = _absolute(_output_directory(config))
@@ -623,10 +682,10 @@ def _run_workflow(
                     output_file=calibration_report,
                     use_library_search_for_ground_truth=True,
                     use_mass_list_for_ground_truth=False,
-                    precursor_tolerance_ppm=5.0,
-                    ms2_tolerance_ppm=10.0,
-                    dot_product_threshold=0.9,
-                    info_score_threshold=1.0,
+                    precursor_tolerance_ppm=config.calibration_precursor_tolerance_ppm,
+                    ms2_tolerance_ppm=config.calibration_ms2_tolerance_ppm,
+                    dot_product_threshold=config.calibration_dot_product_threshold,
+                    info_score_threshold=config.calibration_info_score_threshold,
                     use_carbon="C" in selected,
                     use_sulfur="S" in selected,
                     use_chlorine="Cl" in selected,
@@ -669,13 +728,15 @@ def _run_workflow(
         for table_path, dataframe in compatible:
             annotated = dependencies.annotate(
                 _usable_spectra(dataframe),
-                precursor_mass_accuracy_ppm=3.0,
-                fragment_mass_accuracy_ppm=5.0,
-                normalized_fragment_mass_accuracy_ppm=5.0,
+                precursor_mass_accuracy_ppm=config.precursor_mass_accuracy_ppm,
+                fragment_mass_accuracy_ppm=config.fragment_mass_accuracy_ppm,
+                normalized_fragment_mass_accuracy_ppm=config.normalized_fragment_mass_accuracy_ppm,
                 isotopic_model=effective_model,
                 minimum_element_count_error=config.minimum_element_count_error,
                 maximum_element_count_error=config.maximum_element_count_error,
                 carbon_tolerance=config.carbon_tolerance,
+                min_bounds=config.min_bounds,
+                max_bounds=config.max_bounds,
             )
             name = table_path.stem
             annotated.write_parquet(annotations / f"{name}.parquet")
@@ -696,6 +757,15 @@ def _run_workflow(
                 "polarity": config.polarity,
                 "calibrated_error_bound_scale": config.calibrated_error_bound_scale,
                 "carbon_tolerance": config.carbon_tolerance,
+                "min_bounds": None if config.min_bounds is None else dict(config.min_bounds),
+                "max_bounds": None if config.max_bounds is None else dict(config.max_bounds),
+                "precursor_mass_accuracy_ppm": config.precursor_mass_accuracy_ppm,
+                "fragment_mass_accuracy_ppm": config.fragment_mass_accuracy_ppm,
+                "normalized_fragment_mass_accuracy_ppm": config.normalized_fragment_mass_accuracy_ppm,
+                "calibration_precursor_tolerance_ppm": config.calibration_precursor_tolerance_ppm,
+                "calibration_ms2_tolerance_ppm": config.calibration_ms2_tolerance_ppm,
+                "calibration_dot_product_threshold": config.calibration_dot_product_threshold,
+                "calibration_info_score_threshold": config.calibration_info_score_threshold,
                 "minimum_element_count_error": None
                 if config.minimum_element_count_error is None
                 else dict(config.minimum_element_count_error),
@@ -750,13 +820,13 @@ def _run_workflow(
                 "annotation_parameters": asdict(effective_model),
             },
             "thresholds": {
-                "calibration_precursor_ppm": 5.0,
-                "calibration_ms2_ppm": 10.0,
-                "calibration_dot_product_greater_than": 0.9,
-                "calibration_information_score_greater_than": 1.0,
-                "annotation_precursor_ppm": 3.0,
-                "annotation_fragment_ppm": 5.0,
-                "annotation_normalized_fragment_ppm": 5.0,
+                "calibration_precursor_ppm": config.calibration_precursor_tolerance_ppm,
+                "calibration_ms2_ppm": config.calibration_ms2_tolerance_ppm,
+                "calibration_dot_product_greater_than": config.calibration_dot_product_threshold,
+                "calibration_information_score_greater_than": config.calibration_info_score_threshold,
+                "annotation_precursor_ppm": config.precursor_mass_accuracy_ppm,
+                "annotation_fragment_ppm": config.fragment_mass_accuracy_ppm,
+                "annotation_normalized_fragment_ppm": config.normalized_fragment_mass_accuracy_ppm,
             },
         }
         (stage / "manifest.json").write_text(
@@ -830,12 +900,24 @@ def _build_argument_parser(*, positive_compatibility: bool) -> argparse.Argument
         type=_parse_element_count_error_json,
         help="JSON integer margin ceilings, applied after floors; no effect without a calibrated center.",
     )
+    parser.add_argument("--min-bounds", type=_parse_elemental_bounds_json)
+    parser.add_argument("--max-bounds", type=_parse_elemental_bounds_json)
     parser.add_argument(
         "--carbon-tolerance",
         type=float,
         default=None,
         help="Nonnegative carbon-count tolerance around the raw calibrated estimate.",
     )
+    for name, default, help_text in (
+        ("precursor-mass-accuracy-ppm", 3.0, "Formula annotation MS1 precursor mass accuracy in ppm."),
+        ("fragment-mass-accuracy-ppm", 5.0, "Formula annotation fragment mass accuracy in ppm."),
+        ("normalized-fragment-mass-accuracy-ppm", 5.0, "Formula annotation normalized-fragment mass accuracy in ppm."),
+        ("calibration-precursor-tolerance-ppm", 5.0, "Calibration precursor matching tolerance in ppm."),
+        ("calibration-ms2-tolerance-ppm", 10.0, "Calibration MS2 matching tolerance in ppm."),
+        ("calibration-dot-product-threshold", 0.9, "Calibration minimum dot-product score."),
+        ("calibration-info-score-threshold", 1.0, "Calibration minimum information score."),
+    ):
+        parser.add_argument(f"--{name}", type=float, default=default, help=help_text)
     if positive_compatibility:
         parser.set_defaults(
             msdial_method=default_method("positive"),
@@ -843,6 +925,16 @@ def _build_argument_parser(*, positive_compatibility: bool) -> argparse.Argument
         )
     parser.add_argument("--overwrite", action="store_true")
     return parser
+
+
+def _parse_elemental_bounds_json(value: str) -> dict[str, int]:
+    try:
+        minimum, _ = validate_elemental_bounds(json.loads(value), None)
+        if minimum is None:
+            raise ValueError("elemental bounds must be a JSON object, not null")
+        return minimum
+    except (ValueError, TypeError) as error:
+        raise argparse.ArgumentTypeError(str(error)) from error
 
 
 def _parse_element_count_error_json(value: str) -> dict[str, int]:
@@ -872,9 +964,18 @@ def configuration_from_arguments(
         load_model_path=arguments.load_model,
         save_model_path=arguments.save_model,
         calibrated_error_bound_scale=arguments.calibrated_error_bound_scale,
+        min_bounds=arguments.min_bounds,
+        max_bounds=arguments.max_bounds,
         minimum_element_count_error=arguments.minimum_element_count_error,
         maximum_element_count_error=arguments.maximum_element_count_error,
         carbon_tolerance=arguments.carbon_tolerance,
+        precursor_mass_accuracy_ppm=arguments.precursor_mass_accuracy_ppm,
+        fragment_mass_accuracy_ppm=arguments.fragment_mass_accuracy_ppm,
+        normalized_fragment_mass_accuracy_ppm=arguments.normalized_fragment_mass_accuracy_ppm,
+        calibration_precursor_tolerance_ppm=arguments.calibration_precursor_tolerance_ppm,
+        calibration_ms2_tolerance_ppm=arguments.calibration_ms2_tolerance_ppm,
+        calibration_dot_product_threshold=arguments.calibration_dot_product_threshold,
+        calibration_info_score_threshold=arguments.calibration_info_score_threshold,
     )
 
 
@@ -894,6 +995,15 @@ class MsdialWorkflowParameters:
     minimum_element_count_error: Mapping[str, int] | None = None
     maximum_element_count_error: Mapping[str, int] | None = None
     carbon_tolerance: int | float | None = None
+    min_bounds: Mapping[str, int] | None = None
+    max_bounds: Mapping[str, int] | None = None
+    precursor_mass_accuracy_ppm: float = 3.0
+    fragment_mass_accuracy_ppm: float = 5.0
+    normalized_fragment_mass_accuracy_ppm: float = 5.0
+    calibration_precursor_tolerance_ppm: float = 5.0
+    calibration_ms2_tolerance_ppm: float = 10.0
+    calibration_dot_product_threshold: float = 0.9
+    calibration_info_score_threshold: float = 1.0
 
 
 def _source_to_glob(source: str | Path) -> str:
@@ -924,6 +1034,15 @@ def run_msdial_annotation(
     minimum_element_count_error: Mapping[str, int] | None = None,
     maximum_element_count_error: Mapping[str, int] | None = None,
     carbon_tolerance: int | float | None = None,
+    min_bounds: Mapping[str, int] | None = None,
+    max_bounds: Mapping[str, int] | None = None,
+    precursor_mass_accuracy_ppm: float = 3.0,
+    fragment_mass_accuracy_ppm: float = 5.0,
+    normalized_fragment_mass_accuracy_ppm: float = 5.0,
+    calibration_precursor_tolerance_ppm: float = 5.0,
+    calibration_ms2_tolerance_ppm: float = 10.0,
+    calibration_dot_product_threshold: float = 0.9,
+    calibration_info_score_threshold: float = 1.0,
 ) -> Path:
     """Run explicitly polarity-selected MS-DIAL annotation with the complete CLI option surface."""
     return main(
@@ -943,6 +1062,15 @@ def run_msdial_annotation(
             minimum_element_count_error=minimum_element_count_error,
             maximum_element_count_error=maximum_element_count_error,
             carbon_tolerance=carbon_tolerance,
+            min_bounds=min_bounds,
+            max_bounds=max_bounds,
+            precursor_mass_accuracy_ppm=precursor_mass_accuracy_ppm,
+            fragment_mass_accuracy_ppm=fragment_mass_accuracy_ppm,
+            normalized_fragment_mass_accuracy_ppm=normalized_fragment_mass_accuracy_ppm,
+            calibration_precursor_tolerance_ppm=calibration_precursor_tolerance_ppm,
+            calibration_ms2_tolerance_ppm=calibration_ms2_tolerance_ppm,
+            calibration_dot_product_threshold=calibration_dot_product_threshold,
+            calibration_info_score_threshold=calibration_info_score_threshold,
         )
     )
 
@@ -980,6 +1108,15 @@ def run_complete_msdial_workflow(
         minimum_element_count_error=parameters.minimum_element_count_error,
         maximum_element_count_error=parameters.maximum_element_count_error,
         carbon_tolerance=parameters.carbon_tolerance,
+        min_bounds=parameters.min_bounds,
+        max_bounds=parameters.max_bounds,
+        precursor_mass_accuracy_ppm=parameters.precursor_mass_accuracy_ppm,
+        fragment_mass_accuracy_ppm=parameters.fragment_mass_accuracy_ppm,
+        normalized_fragment_mass_accuracy_ppm=parameters.normalized_fragment_mass_accuracy_ppm,
+        calibration_precursor_tolerance_ppm=parameters.calibration_precursor_tolerance_ppm,
+        calibration_ms2_tolerance_ppm=parameters.calibration_ms2_tolerance_ppm,
+        calibration_dot_product_threshold=parameters.calibration_dot_product_threshold,
+        calibration_info_score_threshold=parameters.calibration_info_score_threshold,
     )
 
 

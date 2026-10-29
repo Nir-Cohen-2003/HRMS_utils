@@ -11,7 +11,7 @@ import polars as pl
 import pytest
 from polars.plugins import register_plugin_function
 
-from hrms_utils.element_count_error import validate_element_count_errors
+from hrms_utils.element_count_error import validate_element_count_errors, validate_elemental_bounds
 from hrms_utils.formats.msdial import annotate_chromatogram_with_formulas
 from hrms_utils.hrms_core import LIB, CalibratedIsotopicModel, MassDecomposerUtils
 from hrms_utils.msdial_annotation import _annotation_model
@@ -37,6 +37,21 @@ def _spectrum(element: str = "C", count: float = 10.0) -> pl.DataFrame:
     )
 
 
+def test_validate_elemental_bounds_accepts_sparse_copies_and_contradictions() -> None:
+    from collections import UserDict
+
+    minimum = UserDict({"H": 3, "Br": 2})
+    validated_minimum, validated_maximum = validate_elemental_bounds(minimum, {"H": 1})
+    minimum["H"] = 9
+    assert validated_minimum == {"H": 3, "Br": 2}
+    assert validated_maximum == {"H": 1}
+    assert validate_elemental_bounds(None, {}) == (None, {})
+    with pytest.raises(ValueError, match="unsupported"):
+        validate_elemental_bounds({"c": 1}, None)
+    with pytest.raises(ValueError, match="not bool"):
+        validate_elemental_bounds({"C": True}, None)
+
+
 def _bounds(frame: pl.DataFrame, **kwargs: Any) -> list[int]:
     result = frame.select(
         pl.col("precursor").mass_decomposition.deduce_isotopic_pattern(
@@ -50,6 +65,106 @@ def _bounds(frame: pl.DataFrame, **kwargs: Any) -> list[int]:
     )
     assert result.dtypes == [pl.Array(pl.Int32, 24)]
     return result.to_series()[0].to_list()
+
+
+def test_manual_bounds_intersect_all_elements_without_isotope_evidence() -> None:
+    symbols = ("H", "C", "N", "O", "F", "Na", "P", "S", "Cl", "K", "Br", "I")
+    minimum = {symbol: 2 for symbol in symbols}
+    maximum = {symbol: 4 for symbol in symbols}
+    frame = pl.DataFrame(
+        {"precursor": [100.0], "masses": [[100.0]], "intensities": [[1e6]]}
+    )
+    values = _bounds(frame, min_bounds=minimum, max_bounds=maximum)
+    minimum_only = _bounds(frame, min_bounds=minimum)
+    maximum_only = _bounds(frame, max_bounds=maximum)
+    assert values[:12] == minimum_only[:12]
+    assert values[12:] == maximum_only[12:]
+    assert all(value >= 2 for value in values[:12])
+    assert all(value <= 4 for value in values[12:])
+    only_minimum = _bounds(frame, min_bounds={"H": 3})
+    without_minimum = _bounds(frame)
+    assert only_minimum[0] >= 3
+    assert only_minimum[1:] == without_minimum[1:]
+    only_maximum = _bounds(frame, max_bounds={"I": 1})
+    without_maximum = _bounds(frame)
+    assert only_maximum[23] <= 1
+    assert only_maximum[:23] == without_maximum[:23]
+    empty = _bounds(_spectrum(), min_bounds={"C": 8}, max_bounds={"C": 2})
+    assert empty[1] == 9 and empty[13] == 2
+
+
+def test_manual_bounds_preserve_native_failure_sentinels_and_nulls() -> None:
+    frame = pl.DataFrame(
+        {
+            "precursor": [100.0, None],
+            "masses": [[99.0], None],
+            "intensities": [[1e6], None],
+        },
+        schema={
+            "precursor": pl.Float64,
+            "masses": pl.List(pl.Float64),
+            "intensities": pl.List(pl.Float64),
+        },
+    )
+    plain = frame.select(
+        pl.col("precursor").mass_decomposition.deduce_isotopic_pattern(
+            "masses", "intensities", minimum_intensity=1.0,
+            isotopic_mass_tolerance_ppm=0.1, model=MODEL
+        )
+    ).to_series().to_list()
+    bounded = frame.select(
+        pl.col("precursor").mass_decomposition.deduce_isotopic_pattern(
+            "masses", "intensities", minimum_intensity=1.0,
+            isotopic_mass_tolerance_ppm=0.1, model=MODEL,
+            min_bounds={"C": 4}, max_bounds={"C": 5}
+        )
+    ).to_series().to_list()
+    assert bounded[0] == plain[0]
+    assert bounded[1] is None
+
+
+def test_carbon_tolerance_precedes_manual_bound_intersection() -> None:
+    frame = _spectrum(count=10.25)
+    tolerant = _bounds(frame, carbon_tolerance=2)
+    assert (tolerant[1], tolerant[13]) == (9, 12)
+    manual = _bounds(
+        frame, carbon_tolerance=2, min_bounds={"C": 10}, max_bounds={"C": 11}
+    )
+    assert (manual[1], manual[13]) == (10, 11)
+    disjoint = _bounds(frame, carbon_tolerance=2, min_bounds={"C": 13})
+    assert (disjoint[1], disjoint[13]) == (13, 12)
+
+
+def test_inferred_empty_manual_intersection_reaches_decomposer_before_candidates() -> None:
+    frame = _spectrum(count=10.25)
+    bounds = _bounds(frame, carbon_tolerance=2, min_bounds={"C": 13})
+    assert (bounds[1], bounds[13]) == (13, 12)
+    decomposer_input = pl.DataFrame(
+        {
+            "mass_data": [
+                {
+                    "mass": 100.0,
+                    "min_bounds": bounds[:12],
+                    "max_bounds": bounds[12:],
+                }
+            ]
+        },
+        schema={
+            "mass_data": pl.Struct(
+                [
+                    pl.Field("mass", pl.Float64),
+                    pl.Field("min_bounds", pl.Array(pl.Int32, 12)),
+                    pl.Field("max_bounds", pl.Array(pl.Int32, 12)),
+                ]
+            )
+        },
+    )
+    result = decomposer_input.select(
+        pl.col("mass_data").mass_decomposition.decompose_mass_with_bounds()
+    ).item()
+    assert result["formulas"] == []
+    assert result["formulas_str"] == []
+    assert result["errors_ppm"] == []
 
 
 @pytest.mark.parametrize("element", list(ISOTOPES))

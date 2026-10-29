@@ -47,6 +47,15 @@ class PositiveMsdialAnnotationConfig:
     minimum_element_count_error: Mapping[str, int] | None = None
     maximum_element_count_error: Mapping[str, int] | None = None
     carbon_tolerance: int | float | None = None
+    min_bounds: Mapping[str, int] | None = None
+    max_bounds: Mapping[str, int] | None = None
+    precursor_mass_accuracy_ppm: float = 3.0
+    fragment_mass_accuracy_ppm: float = 5.0
+    normalized_fragment_mass_accuracy_ppm: float = 5.0
+    calibration_precursor_tolerance_ppm: float = 5.0
+    calibration_ms2_tolerance_ppm: float = 10.0
+    calibration_dot_product_threshold: float = 0.9
+    calibration_info_score_threshold: float = 1.0
 
 
 def _generic_config(
@@ -120,6 +129,15 @@ class PositiveMsdialWorkflowParameters:
     minimum_element_count_error: Mapping[str, int] | None = None
     maximum_element_count_error: Mapping[str, int] | None = None
     carbon_tolerance: int | float | None = None
+    min_bounds: Mapping[str, int] | None = None
+    max_bounds: Mapping[str, int] | None = None
+    precursor_mass_accuracy_ppm: float = 3.0
+    fragment_mass_accuracy_ppm: float = 5.0
+    normalized_fragment_mass_accuracy_ppm: float = 5.0
+    calibration_precursor_tolerance_ppm: float = 5.0
+    calibration_ms2_tolerance_ppm: float = 10.0
+    calibration_dot_product_threshold: float = 0.9
+    calibration_info_score_threshold: float = 1.0
 
 
 def _source_to_glob(source: str | Path) -> str:
@@ -149,6 +167,15 @@ def run_positive_msdial_annotation(
     minimum_element_count_error: Mapping[str, int] | None = None,
     maximum_element_count_error: Mapping[str, int] | None = None,
     carbon_tolerance: int | float | None = None,
+    min_bounds: Mapping[str, int] | None = None,
+    max_bounds: Mapping[str, int] | None = None,
+    precursor_mass_accuracy_ppm: float = 3.0,
+    fragment_mass_accuracy_ppm: float = 5.0,
+    normalized_fragment_mass_accuracy_ppm: float = 5.0,
+    calibration_precursor_tolerance_ppm: float = 5.0,
+    calibration_ms2_tolerance_ppm: float = 10.0,
+    calibration_dot_product_threshold: float = 0.9,
+    calibration_info_score_threshold: float = 1.0,
 ) -> Path:
     """Run positive MS-DIAL annotation with the complete CLI option surface."""
     return main(
@@ -167,6 +194,15 @@ def run_positive_msdial_annotation(
             minimum_element_count_error=minimum_element_count_error,
             maximum_element_count_error=maximum_element_count_error,
             carbon_tolerance=carbon_tolerance,
+            min_bounds=min_bounds,
+            max_bounds=max_bounds,
+            precursor_mass_accuracy_ppm=precursor_mass_accuracy_ppm,
+            fragment_mass_accuracy_ppm=fragment_mass_accuracy_ppm,
+            normalized_fragment_mass_accuracy_ppm=normalized_fragment_mass_accuracy_ppm,
+            calibration_precursor_tolerance_ppm=calibration_precursor_tolerance_ppm,
+            calibration_ms2_tolerance_ppm=calibration_ms2_tolerance_ppm,
+            calibration_dot_product_threshold=calibration_dot_product_threshold,
+            calibration_info_score_threshold=calibration_info_score_threshold,
         )
     )
 
@@ -201,6 +237,15 @@ def run_complete_positive_msdial_workflow(
         minimum_element_count_error=parameters.minimum_element_count_error,
         maximum_element_count_error=parameters.maximum_element_count_error,
         carbon_tolerance=parameters.carbon_tolerance,
+        min_bounds=parameters.min_bounds,
+        max_bounds=parameters.max_bounds,
+        precursor_mass_accuracy_ppm=parameters.precursor_mass_accuracy_ppm,
+        fragment_mass_accuracy_ppm=parameters.fragment_mass_accuracy_ppm,
+        normalized_fragment_mass_accuracy_ppm=parameters.normalized_fragment_mass_accuracy_ppm,
+        calibration_precursor_tolerance_ppm=parameters.calibration_precursor_tolerance_ppm,
+        calibration_ms2_tolerance_ppm=parameters.calibration_ms2_tolerance_ppm,
+        calibration_dot_product_threshold=parameters.calibration_dot_product_threshold,
+        calibration_info_score_threshold=parameters.calibration_info_score_threshold,
     )
 
 

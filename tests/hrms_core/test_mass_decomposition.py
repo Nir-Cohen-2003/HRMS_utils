@@ -101,6 +101,7 @@ def test_decompose_mass_batch():
         (155.957461,  {"C": 0, "H": 0, "O": 0, "Br": 1}, {"C": 20, "H": 20, "O": 10, "P": 0, "N": 10, "S": 0, "Cl": 0, "Br": 1}, ["C6H5Br"]),
         (432.9951, {"C": 0, "H": 0, "O": 0, "F": 0, "N": 0, "S": 0, "Cl": 0, "Br": 0, "I": 0}, {"C": 10, "H": 11, "O": 6, "F": 6, "N": 2, "S": 2, "Cl": 0, "Br": 0, "I": 0}, ["C10H11F6N2O6S2"]),
         (188.0114, {"C": 0, "H": 0, "O": 0, "Cl": 1}, {"C": 10, "H": 10, "O": 5, "N": 2, "Cl": 1,"S":0}, ["C7H7ClNO3"]),
+        (78.04695, {"C": 8}, {"C": 2}, []),
     ]
     
     masses = [tc[0] for tc in test_cases]
@@ -159,6 +160,46 @@ def test_decompose_mass_batch():
 
         assert sorted_expected == sorted_output, \
             f"Row {i} (mass={masses[i]}): Expected {expected_formulas_str_sorted}, but got {output_formulas_str_sorted}"
+
+def test_all_inverted_bounds_return_typed_empty_collections_in_row_order():
+    rows = [
+        (78.04695, {"C": 8}, {"C": 2}),
+        (140.1062, {"H": 9}, {"H": 3}),
+        (182.073165, {"Br": 2}, {"Br": 1}),
+    ]
+    df = pl.DataFrame(
+        {
+            "mass_data": [
+                {
+                    "mass": mass,
+                    "min_bounds": bounds_to_array(minimum),
+                    "max_bounds": bounds_to_array(maximum),
+                }
+                for mass, minimum, maximum in rows
+            ],
+            "row_id": [0, 1, 2],
+        },
+        schema={
+            "mass_data": pl.Struct([
+                pl.Field("mass", pl.Float64),
+                pl.Field("min_bounds", pl.Array(pl.Int32, NUM_ELEMENTS)),
+                pl.Field("max_bounds", pl.Array(pl.Int32, NUM_ELEMENTS)),
+            ]),
+            "row_id": pl.Int32,
+        },
+    ).with_columns(
+        pl.col("mass_data").mass_decomposition.decompose_mass_with_bounds(
+            min_dbe=-0.5, max_dbe=40.0, tolerance_ppm=5.0, dbe_mode="half_integer"
+        ).alias("decomposed").struct.unnest()
+    )
+    assert df["row_id"].to_list() == [0, 1, 2]
+    assert df.schema["formulas"] == pl.List(pl.Array(pl.Int32, shape=(NUM_ELEMENTS,)))
+    assert df.schema["formulas_str"] == pl.List(pl.String)
+    assert df.schema["errors_ppm"] == pl.List(pl.Float64)
+    assert df["formulas"].to_list() == [[], [], []]
+    assert df["formulas_str"].to_list() == [[], [], []]
+    assert df["errors_ppm"].to_list() == [[], [], []]
+
 
 def test_clean_and_normalize_spectrum_batch_no_water():
     """

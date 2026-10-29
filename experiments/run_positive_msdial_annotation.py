@@ -33,8 +33,7 @@ from hrms_utils.positive_msdial_annotation import (  # noqa: F401
 )
 
 DEFAULT_METHOD = Path("experiments/msdial_console_params_positive.txt")
-# Shared runner preserves precursor_mass_accuracy_ppm=3.0, fragment_mass_accuracy_ppm=5.0,
-# normalized_fragment_mass_accuracy_ppm=5.0.
+# Set precursor_mass_accuracy_ppm=5.0 here for plasma-specific formula assignment if required.
 
 
 def build_argument_parser() -> argparse.ArgumentParser:

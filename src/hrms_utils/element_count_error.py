@@ -6,6 +6,28 @@ from collections.abc import Mapping
 
 ELEMENT_COUNT_ERROR_KEYS = frozenset({"C", "S", "Cl", "Br"})
 MAXIMUM_ELEMENT_COUNT_ERROR = 2**31 - 1
+ELEMENTAL_BOUND_KEYS = frozenset({"H", "C", "N", "O", "F", "Na", "P", "S", "Cl", "K", "Br", "I"})
+
+
+def validate_elemental_bounds(
+    min_bounds: Mapping[str, int] | None,
+    max_bounds: Mapping[str, int] | None,
+) -> tuple[dict[str, int] | None, dict[str, int] | None]:
+    """Validate and copy sparse manual elemental count bounds."""
+    validated: list[dict[str, int] | None] = []
+    for name, values in (("min_bounds", min_bounds), ("max_bounds", max_bounds)):
+        if values is None:
+            validated.append(None)
+            continue
+        if not isinstance(values, Mapping):
+            raise ValueError(f"{name} must be a mapping of element symbols to integer counts.")
+        for element, value in values.items():
+            if element not in ELEMENTAL_BOUND_KEYS:
+                raise ValueError(f"{name} has unsupported element symbol {element!r}.")
+            if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= MAXIMUM_ELEMENT_COUNT_ERROR:
+                raise ValueError(f"{name}[{element!r}] must be an integer in 0..{MAXIMUM_ELEMENT_COUNT_ERROR} (not bool).")
+        validated.append({element: int(value) for element, value in values.items()})
+    return validated[0], validated[1]
 
 
 def validate_carbon_tolerance(value: int | float | None) -> float | None:

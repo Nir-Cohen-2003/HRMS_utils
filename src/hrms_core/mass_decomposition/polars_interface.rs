@@ -200,6 +200,11 @@ fn mass_decomposition_with_bounds(
     let results_by_bounds: Vec<_> = bounds_to_data
         .into_par_iter()
         .flat_map(|((min_bounds, max_bounds), data)| {
+            if (0..NUM_ELEMENTS).any(|index| min_bounds[index] > max_bounds[index]) {
+                return data.into_par_iter()
+                    .map(|(idx, _mass)| (idx, Vec::new(), Vec::new()))
+                    .collect::<Vec<_>>();
+            }
             // The precomputed cache always contains the 'ALL' preset, so construction
             // can only fail if the element set is genuinely unsupported. The
             // fail-fast style is preserved with a clear message.
@@ -481,18 +486,21 @@ fn isotopic_pattern_output(_fields: &[Field]) -> PolarsResult<Field> {
 }
 
 fn parse_bounds(
-    bounds_map: Option<HashMap<String, i32>>,
+    bounds_map: Option<&HashMap<String, i32>>,
     defaults: [i32; NUM_ELEMENTS],
-) -> [i32; NUM_ELEMENTS] {
+) -> Result<[i32; NUM_ELEMENTS], String> {
     let mut bounds = defaults;
     if let Some(map) = bounds_map {
-        for (k, v) in map {
-            if let Some(idx) = ELEMENT_SYMBOLS.iter().position(|&s| s == k) {
-                bounds[idx] = v;
+        for (key, value) in map {
+            let idx = ELEMENT_SYMBOLS.iter().position(|&symbol| symbol == key)
+                .ok_or_else(|| format!("unsupported element symbol {key:?} in manual bounds"))?;
+            if *value < 0 {
+                return Err(format!("manual bound for {key} must be nonnegative"));
             }
+            bounds[idx] = *value;
         }
     }
-    bounds
+    Ok(bounds)
 }
 
 #[polars_expr(output_type_func=isotopic_pattern_output)]
@@ -524,8 +532,16 @@ fn deduce_isotopic_pattern(
     let len = precursor_mzs.len();
 
     // Parse bounds
-    let min_bounds_base = parse_bounds(kwargs.min_bounds, default_min_bounds());
-    let max_bounds_base = parse_bounds(kwargs.max_bounds, default_max_bounds());
+    let min_bounds_base = parse_bounds(kwargs.min_bounds.as_ref(), default_min_bounds())
+        .map_err(|message| polars_err!(ComputeError: "{}", message))?;
+    let max_bounds_base = parse_bounds(kwargs.max_bounds.as_ref(), default_max_bounds())
+        .map_err(|message| polars_err!(ComputeError: "{}", message))?;
+    let manual_min: [Option<i32>; NUM_ELEMENTS] = std::array::from_fn(|index| {
+        kwargs.min_bounds.as_ref().and_then(|values| values.get(ELEMENT_SYMBOLS[index])).copied()
+    });
+    let manual_max: [Option<i32>; NUM_ELEMENTS] = std::array::from_fn(|index| {
+        kwargs.max_bounds.as_ref().and_then(|values| values.get(ELEMENT_SYMBOLS[index])).copied()
+    });
 
     let params = IsotopicPatternParams {
         ms1_mass_tolerance_ppm: kwargs.ms1_mass_tolerance_ppm,
@@ -631,6 +647,17 @@ fn deduce_isotopic_pattern(
                     );
                     row_result[1] = lower;
                     row_result[1 + NUM_ELEMENTS] = upper;
+                }
+                if row_result.iter().any(|value| *value < 0) {
+                    return Some(row_result);
+                }
+                for index in 0..NUM_ELEMENTS {
+                    if let Some(minimum) = manual_min[index] {
+                        row_result[index] = row_result[index].max(minimum);
+                    }
+                    if let Some(maximum) = manual_max[index] {
+                        row_result[index + NUM_ELEMENTS] = row_result[index + NUM_ELEMENTS].min(maximum);
+                    }
                 }
                 Some(row_result)
             } else {

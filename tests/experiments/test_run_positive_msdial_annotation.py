@@ -6,6 +6,7 @@ import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import polars as pl
@@ -123,11 +124,11 @@ def test_mzml_glob_rejects_duplicate_stems(tmp_path: Path) -> None:
         positive_annotation._find_mzml_paths(str(tmp_path / "*.mzML"))
 
 
-def test_annotation_tolerances_are_explicit_in_source() -> None:
-    source = _MODULE_PATH.read_text(encoding="utf-8")
-    assert "precursor_mass_accuracy_ppm=3.0" in source
-    assert "fragment_mass_accuracy_ppm=5.0" in source
-    assert "normalized_fragment_mass_accuracy_ppm=5.0" in source
+def test_positive_workflow_tolerance_defaults_are_public_configuration() -> None:
+    config = positive_annotation.PositiveMsdialAnnotationConfig()
+    assert config.precursor_mass_accuracy_ppm == 3.0
+    assert config.fragment_mass_accuracy_ppm == 5.0
+    assert config.normalized_fragment_mass_accuracy_ppm == 5.0
 
 
 def test_main_publishes_layout_and_manifest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -193,15 +194,17 @@ def test_main_publishes_layout_and_manifest(tmp_path: Path, monkeypatch: pytest.
             ),
         )[1],
     )
-    monkeypatch.setattr(
-        positive_annotation,
-        "annotate_chromatogram_with_formulas",
-        lambda dataframe, **kwargs: dataframe.with_columns(
+    annotation_settings: dict[str, Any] = {}
+
+    def annotate(dataframe: pl.DataFrame, **kwargs: Any) -> pl.DataFrame:
+        annotation_settings.update(kwargs)
+        return dataframe.with_columns(
             pl.lit("C1").alias("precursor_formula_str"),
             pl.lit(0.0).alias("precursor_errors_ppm"),
             pl.lit(1.0).alias("explained_intensity"),
-        ),
-    )
+        )
+
+    monkeypatch.setattr(positive_annotation, "annotate_chromatogram_with_formulas", annotate)
     output = tmp_path / "published"
     result = positive_annotation.main(
         positive_annotation.PositiveMsdialAnnotationConfig(
@@ -211,6 +214,7 @@ def test_main_publishes_layout_and_manifest(tmp_path: Path, monkeypatch: pytest.
             output_directory=output,
             msdial_method=method,
             metadata_values=VALID_METADATA,
+            precursor_mass_accuracy_ppm=5.0,
         )
     )
     assert result == output.resolve()
@@ -220,6 +224,9 @@ def test_main_publishes_layout_and_manifest(tmp_path: Path, monkeypatch: pytest.
     assert (output / "SCHEMA.md").exists()
     assert (output / "calibration/model.json").exists()
     manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+    assert annotation_settings["precursor_mass_accuracy_ppm"] == 5.0
+    assert manifest["config"]["precursor_mass_accuracy_ppm"] == 5.0
+    assert manifest["thresholds"]["annotation_precursor_ppm"] == 5.0
     assert manifest["thresholds"]["annotation_fragment_ppm"] == 5.0
     assert manifest["model"]["source"] == "fitted"
     assert manifest["model"]["path"] == "calibration/model.json"

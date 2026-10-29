@@ -12,6 +12,7 @@ import polars as pl
 from ..formula_annotation.element_table import ELEMENT_INDEX, ELEMENT_MASSES
 from ..hrms_core import *
 from ..hrms_core import CalibratedIsotopicModel
+from ..element_count_error import validate_elemental_bounds
 
 T = TypeVar("T", pl.DataFrame, pl.LazyFrame)
 
@@ -238,7 +239,7 @@ def subtract_blank_frame(
 
 def annotate_chromatogram_with_formulas(
     chromatogram: pl.DataFrame,
-    max_bounds: dict | None = None,
+    max_bounds: Mapping[str, int] | None = None,
     precursor_mass_accuracy_ppm: float = 3.0,
     fragment_mass_accuracy_ppm: float = 5.0,
     normalized_fragment_mass_accuracy_ppm: float = 4.0,
@@ -257,6 +258,7 @@ def annotate_chromatogram_with_formulas(
     minimum_element_count_error: Mapping[str, int] | None = None,
     maximum_element_count_error: Mapping[str, int] | None = None,
     carbon_tolerance: int | float | None = None,
+    min_bounds: Mapping[str, int] | None = None,
 ) -> pl.DataFrame:
     """
     Annotate an MSDIAL chromatogram with isotopic patterns, candidate elemental formulas
@@ -354,6 +356,7 @@ def annotate_chromatogram_with_formulas(
     - The function performs no downstream filtering of candidate formulas; downstream
       ranking/selection is the caller's responsibility.
     """
+    min_bounds, max_bounds = validate_elemental_bounds(min_bounds, max_bounds)
     # Isotopic pattern deduction
     chromatogram = (
         chromatogram.with_columns(
@@ -368,6 +371,7 @@ def annotate_chromatogram_with_formulas(
                 minimum_element_count_error=minimum_element_count_error,
                 maximum_element_count_error=maximum_element_count_error,
                 carbon_tolerance=carbon_tolerance,
+                min_bounds=min_bounds,
                 max_bounds=max_bounds,
             )
             .alias("bounds")
