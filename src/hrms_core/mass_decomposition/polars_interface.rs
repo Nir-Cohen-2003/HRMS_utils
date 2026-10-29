@@ -1,3 +1,4 @@
+use super::ionization::{clean_ion_spectrum, decompose_ion, IonPolarity};
 use super::isotope_count_error::{
     clamp_carbon_tolerance, clamp_count_margins, deduce_isotopic_pattern_with_centers,
     validate_count_errors, TARGET_ELEMENTS,
@@ -22,6 +23,23 @@ use rayon::prelude::*;
 use std::collections::HashMap;
 use std::sync::Arc; // Add to Cargo.toml if not present
 
+fn decode_polarities(inputs: &[Series], len: usize) -> PolarsResult<Vec<IonPolarity>> {
+    if inputs.len() == 1 { return Ok(vec![IonPolarity::Neutral; len]); }
+    let values = inputs[1].str()?;
+    if values.len() != 1 && values.len() != len {
+        return Err(PolarsError::ComputeError("polarity length must be one or match the input length".into()));
+    }
+    let mut decoded = Vec::with_capacity(values.len());
+    for value in values {
+        decoded.push(match value {
+            Some("positive") => IonPolarity::Positive,
+            Some("negative") => IonPolarity::Negative,
+            _ => return Err(PolarsError::ComputeError("polarity must be non-null and either positive or negative".into())),
+        });
+    }
+    if decoded.len() == 1 { Ok(vec![decoded[0]; len]) } else { Ok(decoded) }
+}
+
 fn mass_decomposition_output(_fields: &[Field]) -> PolarsResult<Field> {
     let formula_field = Field::new(
         "formulas".into(),
@@ -44,8 +62,13 @@ fn mass_decomposition_output(_fields: &[Field]) -> PolarsResult<Field> {
 
 #[polars_expr(output_type_func=mass_decomposition_output)]
 fn mass_decomposition(inputs: &[Series], kwargs: DecompositionKwargs) -> PolarsResult<Series> {
-    let masses = inputs[0].f64()?;
+    let mass_series = inputs[0].rechunk();
+    let masses = mass_series.f64()?;
+    if masses.null_count() != 0 {
+        return Err(PolarsError::ComputeError("mass values must be non-null".into()));
+    }
     let len = masses.len();
+    let polarities = decode_polarities(inputs, len)?;
     let min_bounds: [i32; NUM_ELEMENTS] = kwargs.min_bounds.unwrap();
     let max_bounds: [i32; NUM_ELEMENTS] = kwargs.max_bounds.unwrap();
 
@@ -73,7 +96,7 @@ fn mass_decomposition(inputs: &[Series], kwargs: DecompositionKwargs) -> PolarsR
         .par_iter()
         .enumerate()
         .map(|(idx, &mass)| {
-            let (formulas, errors) = decomposer.decompose(mass, &params);
+            let (formulas, errors) = decompose_ion(&decomposer, mass, &params, polarities[idx]);
             (idx, formulas, errors)
         })
         .collect();
@@ -130,6 +153,7 @@ fn mass_decomposition_with_bounds(
     let input_series = &inputs[0];
     let input_struct = input_series.struct_()?;
     let num_rows = input_struct.len();
+    let polarities = decode_polarities(inputs, num_rows)?;
 
     let mass_series = input_struct.field_by_name("mass")?;
     let min_bounds_series = input_struct.field_by_name("min_bounds")?;
@@ -216,7 +240,7 @@ fn mass_decomposition_with_bounds(
 
             data.into_par_iter()
                 .map(|(idx, mass)| {
-                    let (formulas, errors) = decomposer.decompose(mass, &params);
+                    let (formulas, errors) = decompose_ion(&decomposer, mass, &params, polarities[idx]);
                     (idx, formulas, errors)
                 })
                 .collect::<Vec<_>>()
@@ -313,6 +337,7 @@ fn spectrum_decomposition_normalized(
     let s: &Series = &inputs[0];
     let ca: &ChunkedArray<StructType> = s.struct_()?;
     let len: usize = ca.len();
+    let polarities = decode_polarities(inputs, len)?;
 
     // Don't rechunk - work with existing chunks directly
     let masses_series: Series = ca.field_by_name("mz")?;
@@ -323,9 +348,19 @@ fn spectrum_decomposition_normalized(
     let intensities_ca: &ChunkedArray<ListType> = intensities_series.list()?;
     let precursor_ca: &ChunkedArray<FixedSizeListType> = precursor_series.array()?;
 
-    let masses_vec: Vec<Series> = masses_ca.into_no_null_iter().collect();
-    let intensities_vec: Vec<Series> = intensities_ca.into_no_null_iter().collect();
-    let precursor_vec: Vec<Series> = precursor_ca.into_no_null_iter().collect();
+    let mut rows = Vec::with_capacity(len);
+    for index in 0..len {
+        let masses = masses_ca.get_as_series(index).ok_or_else(|| PolarsError::ComputeError("null spectrum masses".into()))?;
+        let intensities = intensities_ca.get_as_series(index).ok_or_else(|| PolarsError::ComputeError("null spectrum intensities".into()))?;
+        let precursor = precursor_ca.get_as_series(index).ok_or_else(|| PolarsError::ComputeError("null precursor formula".into()))?;
+        if masses.null_count() != 0 || intensities.null_count() != 0 || precursor.null_count() != 0 || masses.len() != intensities.len() || precursor.len() != NUM_ELEMENTS {
+            return Err(PolarsError::ComputeError("invalid spectrum: null values or mismatched lengths".into()));
+        }
+        masses.f64()?;
+        intensities.f64()?;
+        precursor.i32()?;
+        rows.push((masses, intensities, precursor));
+    }
 
     let allow_half_integer = kwargs.dbe_mode == "half_integer";
     let raw_mass_tolerance = kwargs
@@ -338,12 +373,10 @@ fn spectrum_decomposition_normalized(
 
     // Parallel extraction AND processing using zipped vectors
     // let start_first_loop = Instant::now();
-    let indexed_results: Vec<(usize, CleanedAndNormalizedSpectrumResult)> = masses_vec
+    let indexed_results: Vec<(usize, CleanedAndNormalizedSpectrumResult)> = rows
         .into_par_iter()
-        .zip(intensities_vec.into_par_iter())
-        .zip(precursor_vec.into_par_iter())
         .enumerate()
-        .map(|(idx, ((masses_list, intensities_list), precursor_arr))| {
+        .map(|(idx, (masses_list, intensities_list, precursor_arr))| {
             // For List types, we need to downcast to ListArray first, then get values
             let masses_ca: &ChunkedArray<Float64Type> =
                 masses_list.f64().expect("masses should be a List(Float64)");
@@ -384,11 +417,12 @@ fn spectrum_decomposition_normalized(
                 "precomputed cache must cover the requested element set (containing 'ALL')",
             );
 
-            let result = decomposer.clean_and_normalize_spectrum(
-                masses,
-                intensities,
-                &params,
-                normalized_tolerance_ppm,
+            let mass_decomposer = MassDecomposer::new(min_bounds, max_bounds).expect(
+                "precomputed cache must cover the requested element set (containing 'ALL')",
+            );
+            let result = clean_ion_spectrum(
+                &mass_decomposer, &decomposer, masses, intensities, &params,
+                normalized_tolerance_ppm, polarities[idx],
             );
 
             (idx, result)

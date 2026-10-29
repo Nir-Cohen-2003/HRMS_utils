@@ -1,3 +1,4 @@
+import argparse
 import timeit
 from pathlib import Path
 
@@ -10,6 +11,9 @@ from hrms_utils.formats import (
 )
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--polarity", choices=("positive", "negative"), required=True)
+    arguments = parser.parse_args()
     # Resolve the chromatogram file relative to this script to fail fast if missing.
 
     # chromatogram_path = Path(__file__).parent.parent / "data" / "MSDIAL_output.txt"
@@ -42,6 +46,7 @@ if __name__ == "__main__":
         start = timeit.default_timer()
         result = annotate_chromatogram_with_formulas(
             chromatogram_df.clone(),  # clone to ensure each run sees the same input state
+            polarity=arguments.polarity,
             max_bounds={
                 "C": 50,
                 "H": 100,

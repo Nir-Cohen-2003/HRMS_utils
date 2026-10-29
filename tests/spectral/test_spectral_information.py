@@ -1,3 +1,5 @@
+import argparse
+
 from hrms_utils.formats import get_chromatogram, annotate_chromatogram_with_formulas
 import polars as pl
 from pathlib import Path
@@ -7,6 +9,9 @@ import numpy as np
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--polarity", choices=("positive", "negative"), required=True)
+    arguments = parser.parse_args()
     # get chromatogram data
     chromatogram_path = Path(__file__).parent.parent / "data" / "MSDIAL_output.txt"
     assert chromatogram_path.exists(), f"Required chromatogram file not found: {chromatogram_path}"
@@ -18,6 +23,7 @@ if __name__ == "__main__":
     )
     chromatogram_df = annotate_chromatogram_with_formulas(
             chromatogram_df,
+            polarity=arguments.polarity,
             max_bounds={
                 "C": 50,
                 "H": 100,

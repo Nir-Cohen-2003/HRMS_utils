@@ -37,6 +37,18 @@ class CalibratedIsotopicModel:
     hetero_upper_b: float
 
 
+def _polarity_inputs(expr: pl.Expr, polarity: Literal["positive", "negative"] | pl.Expr | None) -> list[pl.Expr]:
+    if polarity is None:
+        return [expr]
+    if isinstance(polarity, pl.Expr):
+        return [expr, polarity]
+    if not isinstance(polarity, str):
+        raise TypeError("polarity must be positive, negative, a Polars expression, or None")
+    if polarity not in ("positive", "negative"):
+        raise ValueError("polarity must be positive or negative")
+    return [expr, pl.lit(polarity)]
+
+
 # Placeholder for the Polars expression namespace
 @pl.api.register_expr_namespace("mass_decomposition")
 class MassDecomposerUtils:
@@ -51,6 +63,8 @@ class MassDecomposerUtils:
         dbe_mode: str = "integer",
         min_bounds: list[int] | None = None,
         max_bounds: list[int] | None = None,
+        *,
+        polarity: Literal["positive", "negative"] | pl.Expr | None = None,
     ) -> pl.Expr:
         """
         Decompose a mass into possible chemical formulas.
@@ -85,7 +99,7 @@ class MassDecomposerUtils:
         }
 
         return register_plugin_function(
-            args=[self._expr],
+            args=_polarity_inputs(self._expr, polarity),
             plugin_path=LIB,
             function_name="mass_decomposition",
             is_elementwise=True,
@@ -98,6 +112,8 @@ class MassDecomposerUtils:
         min_dbe: float = -0.5,
         max_dbe: float = 40.0,
         dbe_mode: str = "integer",
+        *,
+        polarity: Literal["positive", "negative"] | pl.Expr | None = None,
     ) -> pl.Expr:
         """
         Decompose a mass into possible chemical formulas, with per-mass bounds.
@@ -127,7 +143,7 @@ class MassDecomposerUtils:
         }
 
         return register_plugin_function(
-            args=[self._expr],
+            args=_polarity_inputs(self._expr, polarity),
             plugin_path=LIB,
             function_name="mass_decomposition_with_bounds",
             is_elementwise=True,
@@ -142,6 +158,8 @@ class MassDecomposerUtils:
         max_dbe: float = 100.0,
         dbe_mode: str = "any",
         water_absorption: bool = False,
+        *,
+        polarity: Literal["positive", "negative"] | pl.Expr | None = None,
     ) -> pl.Expr:
         """
         Clean and normalize a spectrum with a known precursor.
@@ -173,7 +191,7 @@ class MassDecomposerUtils:
         }
 
         return register_plugin_function(
-            args=[self._expr],
+            args=_polarity_inputs(self._expr, polarity),
             plugin_path=LIB,
             function_name="spectrum_decomposition_normalized",
             is_elementwise=True,

@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from typing import Mapping
+from typing import Literal, Mapping
 from .typing import IntoExprColumn
 
 import polars as pl
@@ -30,6 +30,8 @@ class MassDecomposerUtils:
         dbe_mode: str = "integer",
         min_bounds: list[int] | None = None,
         max_bounds: list[int] | None = None,
+        *,
+        polarity: Literal["positive", "negative"] | pl.Expr | None = None,
     ) -> pl.Expr: ...
 
     def decompose_mass_with_bounds(
@@ -38,6 +40,8 @@ class MassDecomposerUtils:
         min_dbe: float = -0.5,
         max_dbe: float = 40.0,
         dbe_mode: str = "integer",
+        *,
+        polarity: Literal["positive", "negative"] | pl.Expr | None = None,
     ) -> pl.Expr: ...
 
     def deduce_isotopic_pattern(
@@ -64,6 +68,8 @@ class MassDecomposerUtils:
         max_dbe: float = 100.0,
         dbe_mode: str = "any",
         water_absorption: bool = False,
+        *,
+        polarity: Literal["positive", "negative"] | pl.Expr | None = None,
     ) -> pl.Expr: ...
 
 

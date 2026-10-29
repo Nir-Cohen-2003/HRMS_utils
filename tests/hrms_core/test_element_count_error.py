@@ -434,6 +434,7 @@ def test_chromatogram_annotation_forwards_count_maps(
     with pytest.raises(StopAfterBinding):
         annotate_chromatogram_with_formulas(
             pl.DataFrame(),
+            polarity="positive",
             isotopic_model=MODEL,
             minimum_element_count_error={"C": 3},
             maximum_element_count_error={"S": 1},

@@ -728,6 +728,7 @@ def _run_workflow(
         for table_path, dataframe in compatible:
             annotated = dependencies.annotate(
                 _usable_spectra(dataframe),
+                polarity=config.polarity,
                 precursor_mass_accuracy_ppm=config.precursor_mass_accuracy_ppm,
                 fragment_mass_accuracy_ppm=config.fragment_mass_accuracy_ppm,
                 normalized_fragment_mass_accuracy_ppm=config.normalized_fragment_mass_accuracy_ppm,

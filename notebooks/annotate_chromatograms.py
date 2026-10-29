@@ -149,6 +149,7 @@ def _(
         # Annotate with candidate formulas using isotopic pattern + mass decomposition
         annotated = annotate_chromatogram_with_formulas(
             chrom,
+            polarity=mode,
             max_bounds=MAX_BOUNDS,
             precursor_mass_accuracy_ppm=MS1_TOLERANCE_PPM,
             fragment_mass_accuracy_ppm=MS2_TOLERANCE_PPM,

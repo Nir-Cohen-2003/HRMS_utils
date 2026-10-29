@@ -4,3 +4,4 @@ pub mod polars_interface;
 mod precomputed;
 
 mod isotope_count_error;
+mod ionization;

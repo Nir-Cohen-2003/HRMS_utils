@@ -5,6 +5,7 @@
 //! can keep using `crate::mass_decomposition::common::*` import paths.
 
 pub use mass_decomposition::element::{ATOMIC_MASSES, ELEMENT_SYMBOLS, NUM_ELEMENTS};
+pub const ELECTRON_MASS: f64 = 0.000548579909065;
 // `Formula` is re-exported at the crate root of `mass-decomposition` because the
 // canonical definition in `formula.rs` is `pub(crate)`.
 pub use mass_decomposition::formula::formula_to_string;

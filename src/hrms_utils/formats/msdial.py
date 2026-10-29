@@ -255,6 +255,7 @@ def annotate_chromatogram_with_formulas(
         hetero_upper_b=-0.29,
     ),
     *,
+    polarity: Literal["positive", "negative"] | pl.Expr,
     minimum_element_count_error: Mapping[str, int] | None = None,
     maximum_element_count_error: Mapping[str, int] | None = None,
     carbon_tolerance: int | float | None = None,
@@ -356,6 +357,21 @@ def annotate_chromatogram_with_formulas(
     - The function performs no downstream filtering of candidate formulas; downstream
       ranking/selection is the caller's responsibility.
     """
+    polarity_column = "__hrms_annotation_polarity"
+    if polarity_column in chromatogram.columns:
+        raise ValueError(f"Reserved column already exists: {polarity_column}")
+    if isinstance(polarity, str):
+        if polarity not in ("positive", "negative"):
+            raise ValueError("polarity must be positive or negative")
+        polarity_expr = pl.lit(polarity)
+    elif isinstance(polarity, pl.Expr):
+        polarity_expr = polarity
+    else:
+        raise TypeError("polarity must be positive, negative, or a Polars expression")
+    chromatogram = chromatogram.with_columns(polarity_expr.alias(polarity_column))
+    values = chromatogram[polarity_column]
+    if values.dtype != pl.String or values.null_count() or not values.is_in(["positive", "negative"]).all():
+        raise ValueError("polarity values must be non-null and either positive or negative")
     min_bounds, max_bounds = validate_elemental_bounds(min_bounds, max_bounds)
     # Isotopic pattern deduction
     chromatogram = (
@@ -405,6 +421,7 @@ def annotate_chromatogram_with_formulas(
             .mass_decomposition.decompose_mass_with_bounds(
                 tolerance_ppm=precursor_mass_accuracy_ppm,
                 dbe_mode="half_integer",
+                polarity=pl.col(polarity_column),
             )
             .alias("decomposed_formulas_struct")
         )
@@ -449,6 +466,7 @@ def annotate_chromatogram_with_formulas(
                 max_dbe=30.0,
                 dbe_mode="half_integer",
                 water_absorption=False,
+                polarity=pl.col(polarity_column),
             )
             .alias("cleaned_spectra")
         )
@@ -480,7 +498,7 @@ def annotate_chromatogram_with_formulas(
         .alias("explained_intensity")
     ).drop("_total_intensity_before_cleaning")
 
-    return chromatogram
+    return chromatogram.drop(polarity_column)
 
 
 def _get_chromatogram_basic(path: str | Path) -> pl.DataFrame:
