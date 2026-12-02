@@ -1,0 +1,639 @@
+use polars::prelude::*;
+use pyo3::prelude::*;
+use pyo3_polars::PyLazyFrame;
+
+pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_function(wrap_pyfunction!(native_parse_mspec, module)?)?;
+    module.add_function(wrap_pyfunction!(native_parse_mgf, module)?)?;
+    module.add_function(wrap_pyfunction!(native_split_mspec_entries, module)?)?;
+    module.add_function(wrap_pyfunction!(native_read_all_ms2_files, module)?)?;
+    Ok(())
+}
+
+fn read_text(py: Python<'_>, path: &str) -> PyResult<String> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            if let Some(code) = error.raw_os_error() {
+                let description = py.import("os")?.getattr("strerror")?.call1((code,))?;
+                let exception = py.get_type::<pyo3::exceptions::PyOSError>().call1((
+                    code,
+                    description,
+                    path,
+                ))?;
+                return Err(PyErr::from_value(exception));
+            }
+            return Err(error.into());
+        }
+    };
+    match String::from_utf8(bytes) {
+        Ok(text) => Ok(text.replace("\r\n", "\n").replace('\r', "\n")),
+        Err(error) => {
+            let detail = error.utf8_error();
+            let start = detail.valid_up_to();
+            let end = start + detail.error_len().unwrap_or(error.as_bytes().len() - start);
+            let reason = if detail.error_len().is_none() {
+                "unexpected end of data"
+            } else if error.as_bytes()[start] >= 0xc2 && error.as_bytes()[start] <= 0xf4 {
+                "invalid continuation byte"
+            } else {
+                "invalid start byte"
+            };
+            let bytes = pyo3::types::PyBytes::new(py, error.as_bytes());
+            let exception = py
+                .get_type::<pyo3::exceptions::PyUnicodeDecodeError>()
+                .call1(("utf-8", bytes, start, end, reason))?;
+            Err(PyErr::from_value(exception))
+        }
+    }
+}
+
+fn extract(pattern: &str, name: &str) -> Expr {
+    col("raw")
+        .str()
+        .extract(lit(pattern.to_owned()), 1)
+        .alias(name)
+}
+
+#[pyfunction]
+fn native_parse_mspec(py: Python<'_>, path: &str) -> PyResult<PyLazyFrame> {
+    let contents = read_text(py, path)?;
+    let splitter = regex::Regex::new(r"\n\s*\n").unwrap();
+    let mut entries: Vec<&str> = splitter.split(&contents).collect();
+    if entries.last() == Some(&"") {
+        entries.pop();
+    }
+    let frame = df!("raw" => entries)
+        .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?
+        .lazy();
+    let mut expressions = vec![
+        extract(r"(?mi)^\s*COMPOUND_?NAME:\s*(.+)", "_compound_name"),
+        extract(r"(?mi)^\s*Name:\s*(.+)", "_name"),
+        extract(r"(?mi)^\s*TITLE:\s*(.+)", "_title"),
+        extract(r"(?i)NIST#: (\d+)", "nist_id"),
+        extract(r"(?i)DB#: (\d+)", "db_id"),
+        extract(r"(?i)Instrument_?type: (.+)", "instrument_type"),
+        extract(r"(?i)Instrument: (.+)", "instrument"),
+        extract(r"(?i)(?:Spectrum_type|MSLEVEL): (?:MS)?(\d+)", "mslevel"),
+        extract(r"(?i)Collision_gas: (.+)", "collision_gas"),
+        extract(
+            r"(?mi)^\s*COLLISION_ENERGY:\s*(-?\d+\.?\d*(?:[eE][+-]?\d+)?|nan)",
+            "collision_energy",
+        ),
+        extract(
+            r"(?mi)^\s*COLLISION_ENERGY_1:\s*(-?\d+\.?\d*(?:[eE][+-]?\d+)?|nan)",
+            "collision_energy_1",
+        ),
+        extract(
+            r"(?mi)^\s*COLLISION_ENERGY_2:\s*(-?\d+\.?\d*(?:[eE][+-]?\d+)?|nan)",
+            "collision_energy_2",
+        ),
+        extract(
+            r"(?mi)^\s*COLLISION_ENERGY_3:\s*(-?\d+\.?\d*(?:[eE][+-]?\d+)?|nan)",
+            "collision_energy_3",
+        ),
+        extract(
+            r"(?mi)^\s*NORMALIZED_COLLISION_ENERGY:\s*(-?\d+\.?\d*(?:[eE][+-]?\d+)?|nan)",
+            "normalized_collision_energy",
+        ),
+        extract(
+            r"(?mi)^\s*NORMALIZED_COLLISION_ENERGY_1:\s*(-?\d+\.?\d*(?:[eE][+-]?\d+)?|nan)",
+            "normalized_collision_energy_1",
+        ),
+        extract(
+            r"(?mi)^\s*NORMALIZED_COLLISION_ENERGY_2:\s*(-?\d+\.?\d*(?:[eE][+-]?\d+)?|nan)",
+            "normalized_collision_energy_2",
+        ),
+        extract(
+            r"(?mi)^\s*NORMALIZED_COLLISION_ENERGY_3:\s*(-?\d+\.?\d*(?:[eE][+-]?\d+)?|nan)",
+            "normalized_collision_energy_3",
+        ),
+        extract(r"(?i)Ionization: (.+)", "ionization"),
+        extract(r"(?i)Ion_?mode: (p|n)", "_ion_mode_short"),
+        extract(r"(?i)Ion_?mode: (.+)", "ion_mode_full"),
+        extract(r"(?i)Precursor_?type: (.+)", "precursor_type"),
+        extract(
+            r"(?i)(?:PrecursorMZ|Selected Ion m/z): (\d+\.?\d*)",
+            "_precursor_mz_raw",
+        ),
+        extract(r"(?i)PEPMASS: (\d+\.?\d*)", "_pepmass"),
+        extract(r"(?i)MW: (\d+)", "mw"),
+        extract(r"(?i)Formula: (.+)", "molecular_formula"),
+        extract(r"(?i)Num Peaks: (\d+)", "num_peaks"),
+        extract(r"(?i)\nCAS#: ([0-9,-]+)", "cas"),
+        extract(r"(?i)\nInChIKey: (.+)", "inchikey"),
+        extract(r"(?i)\nExactMass: (\d+\.\d+)", "exact_mass"),
+        extract(r"(?i)SMILES: (.+)", "smiles"),
+        extract(r"(?i)InChI: (.+)", "inchi"),
+        extract(r"(?i)CHARGE: (.+)", "charge"),
+        extract(r"(?i)ADDUCT: (.+)", "adduct"),
+        extract(r"(?i)RTINSECONDS: (\d+\.?\d*)", "rt_seconds"),
+        extract(r"(?i)CCS: (\d+\.?\d*)", "ccs"),
+        extract(
+            r"(?i)PRECURSOR_?INTENSITY: (\d+\.?\d*)",
+            "precursor_intensity",
+        ),
+        extract(r"(?i)PRECURSOR_?IM: (\d+\.?\d*)", "precursor_im"),
+        extract(r"(?i)SAMPLE_?INLET: (.+)", "sample_inlet"),
+        extract(r"(?i)COLUMN_?TYPE: (.+)", "column_type"),
+        extract(r"(?i)SPECTRAL_?ENTROPY: (\d+\.?\d*)", "spectral_entropy"),
+        extract(r"(?i)ENAMINE_?CATALOG_?ID: (.+)", "enamine_catalog_id"),
+        extract(r"(?i)PUBCHEM_?CID: (\d+)", "pubchem_cid"),
+        extract(r"(?i)IUPAC_?NAME: (.+)", "iupac_name"),
+        extract(r"(?i)NUM_?EXPLAINED_?PEAKS: (\d+)", "num_explained_peaks"),
+        extract(
+            r"(?i)EXPLAINED_?INTENSITY: (\d+\.?\d*)",
+            "explained_intensity_raw",
+        ),
+        extract(r"(?i)PEAKS_?PPM: (-?\d+\.?\d*)", "peaks_ppm"),
+        extract(r"(?i)PEAKS_?ABS_?PPM: (\d+\.?\d*)", "peaks_abs_ppm"),
+        extract(r"(?i)PRECURSOR_?PPM: (-?\d+\.?\d*)", "precursor_ppm"),
+        extract(r"(?i)ADDUCT_?FORMULA: (.+)", "adduct_formula"),
+        extract(
+            r"(?mi)^\s*(?:energ(?:y|ies)[^:\n]*|(?:[^M\n]|M[^S\n]|MS[^n\n]|MSn[^_\-\n])[^:\n]*energ(?:y|ies))[^:\n]*:\s*(.+)$",
+            "collision_energy_raw",
+        ),
+        col("raw")
+            .str()
+            .extract_all(lit(r"(\d+\.\d+)\s(\d+(\.\d+)?)"))
+            .alias("mz_intensity"),
+    ];
+    // Extraction order determines output column order.
+    let collision = expressions.pop().unwrap();
+    let energy = expressions.pop().unwrap();
+    expressions.insert(9, energy);
+    expressions.push(collision);
+    let frame = frame.with_columns(expressions);
+    let mut conversions = vec![
+        col("nist_id").str().to_integer(lit(10), None, true),
+        col("db_id").str().to_integer(lit(10), None, true),
+        col("mw").str().to_integer(lit(10), None, true),
+        col("_ion_mode_short").str().to_uppercase(),
+        when(col("_ion_mode_short").is_not_null())
+            .then(col("_ion_mode_short"))
+            .when(
+                col("ion_mode_full")
+                    .str()
+                    .contains(lit("(?i)positive"), true),
+            )
+            .then(lit("P"))
+            .when(
+                col("ion_mode_full")
+                    .str()
+                    .contains(lit("(?i)negative"), true),
+            )
+            .then(lit("N"))
+            .when(col("raw").str().contains(lit(r"(?mi)^\s*Positive\b"), true))
+            .then(lit("P"))
+            .when(col("raw").str().contains(lit(r"(?mi)^\s*Negative\b"), true))
+            .then(lit("N"))
+            .otherwise(lit(NULL))
+            .alias("ion_mode"),
+        when(col("ionization").is_not_null())
+            .then(col("ionization"))
+            .when(
+                col("ion_mode_full")
+                    .str()
+                    .extract(lit("(?i)(ESI|APCI|EI|CI|FAB|MALDI|DESI)"), 1)
+                    .is_not_null(),
+            )
+            .then(
+                col("ion_mode_full")
+                    .str()
+                    .extract(lit("(?i)(ESI|APCI|EI|CI|FAB|MALDI|DESI)"), 1),
+            )
+            .when(
+                col("raw")
+                    .str()
+                    .contains(lit(r"(?mi)^\s*Electrospr[a-z]* ionization\b"), true),
+            )
+            .then(lit("ESI"))
+            .otherwise(lit(NULL))
+            .alias("ionization"),
+        col("num_peaks").str().to_integer(lit(10), None, true),
+        coalesce(&[col("precursor_type"), col("adduct")]).alias("precursor_type"),
+        coalesce(&[col("_precursor_mz_raw"), col("_pepmass")])
+            .strict_cast(DataType::Float64)
+            .alias("precursor_mz"),
+        coalesce(&[col("_compound_name"), col("_name"), col("_title")]).alias("name"),
+        col("mslevel").cast(DataType::Int64),
+    ];
+    for name in [
+        "exact_mass",
+        "rt_seconds",
+        "ccs",
+        "precursor_intensity",
+        "collision_energy",
+        "collision_energy_1",
+        "collision_energy_2",
+        "collision_energy_3",
+        "normalized_collision_energy",
+        "normalized_collision_energy_1",
+        "normalized_collision_energy_2",
+        "normalized_collision_energy_3",
+        "precursor_im",
+        "spectral_entropy",
+        "explained_intensity_raw",
+        "peaks_ppm",
+        "peaks_abs_ppm",
+        "precursor_ppm",
+    ] {
+        conversions.push(col(name).cast(DataType::Float64));
+    }
+    for name in ["pubchem_cid", "num_explained_peaks"] {
+        conversions.push(col(name).str().to_integer(lit(10), None, true));
+    }
+    for (index, name) in [(0i64, "raw_spectrum_mz"), (1, "raw_spectrum_intensity")] {
+        conversions.push(
+            col("mz_intensity")
+                .list()
+                .eval(
+                    element()
+                        .str()
+                        .replace_all(lit(r"\s+"), lit(" "), false)
+                        .str()
+                        .split(lit(" "))
+                        .list()
+                        .get(lit(index), false)
+                        .strict_cast(DataType::Float64),
+                )
+                .alias(name),
+        );
+    }
+    let frame = frame.with_columns(conversions).drop(cols([
+        "raw",
+        "mz_intensity",
+        "_pepmass",
+        "ion_mode_full",
+        "_ion_mode_short",
+        "_precursor_mz_raw",
+        "_compound_name",
+        "_name",
+        "_title",
+    ]));
+    Ok(PyLazyFrame(frame))
+}
+
+const MGF_KEYS: &[(&str, &str)] = &[
+    ("COMPOUND_NAME", "name"),
+    ("NAME", "name"),
+    ("TITLE", "title"),
+    ("EXACTMASS", "exact_mass"),
+    ("EXACT_MASS", "exact_mass"),
+    ("FORMULA", "molecular_formula"),
+    ("MOLECULAR_FORMULA", "molecular_formula"),
+    ("INCHI", "inchi"),
+    ("INCHIAUX", "inchikey"),
+    ("INCHIKEY", "inchikey"),
+    ("SMILES", "smiles"),
+    ("MSLEVEL", "mslevel"),
+    ("MS_LEVEL", "mslevel"),
+    ("ADDUCT", "precursor_type"),
+    ("PRECURSOR_TYPE", "precursor_type"),
+    ("PEPMASS", "precursor_mz"),
+    ("PRECURSOR_MZ", "precursor_mz"),
+    ("IONMODE", "ion_mode"),
+    ("ION_MODE", "ion_mode"),
+    ("INSTRUMENT_TYPE", "instrument_type"),
+    ("SOURCE_INSTRUMENT", "instrument"),
+    ("ION_SOURCE", "ionization"),
+    ("RTINSECONDS", "rt_seconds"),
+    ("RT_SECONDS", "rt_seconds"),
+    ("CHARGE", "charge"),
+    ("FEATURE_ID", "feature_id"),
+    ("DESCRIPTION", "description"),
+    ("FEATURE_MS1_HEIGHT", "feature_ms1_height"),
+    ("SPECTYPE", "spectype"),
+    ("SPEC_TYPE", "spectype"),
+    ("FRAGMENTATION_METHOD", "fragmentation_method"),
+    ("ISOLATION_WINDOW", "isolation_window"),
+    ("ACQUISITION", "acquisition"),
+    ("IMS_TYPE", "ims_type"),
+    ("PI", "pi"),
+    ("DATACOLLECTOR", "datacollector"),
+    ("DATASET_ID", "dataset_id"),
+    ("USI", "usi"),
+    ("SCANS", "scans"),
+    ("PRECURSOR_PURITY", "precursor_purity"),
+    ("QUALITY_EXPLAINED_INTENSITY", "quality_explained_intensity"),
+    ("QUALITY_EXPLAINED_SIGNALS", "quality_explained_signals"),
+    ("Num peaks", "num_peaks"),
+    ("NUM_PEAKS", "num_peaks"),
+    ("COLLISION_ENERGY_1", "collision_energy_1"),
+    ("COLLISION_ENERGY_2", "collision_energy_2"),
+    ("COLLISION_ENERGY_3", "collision_energy_3"),
+    ("NORMALIZED_COLLISION_ENERGY", "normalized_collision_energy"),
+    (
+        "NORMALIZED_COLLISION_ENERGY_1",
+        "normalized_collision_energy_1",
+    ),
+    (
+        "NORMALIZED_COLLISION_ENERGY_2",
+        "normalized_collision_energy_2",
+    ),
+    (
+        "NORMALIZED_COLLISION_ENERGY_3",
+        "normalized_collision_energy_3",
+    ),
+];
+
+#[pyfunction]
+fn native_parse_mgf(py: Python<'_>, path: &str, includes_msn: bool) -> PyResult<PyLazyFrame> {
+    use pyo3::exceptions::PyValueError;
+    let contents = read_text(py, path)?;
+    let entry_pattern = regex::Regex::new(r"(?s)BEGIN IONS(.*?)END IONS").unwrap();
+    let entries: Vec<&str> = entry_pattern
+        .captures_iter(&contents)
+        .map(|capture| capture.get(1).unwrap().as_str())
+        .collect();
+    if entries.is_empty() {
+        let exception = py
+            .import("polars.exceptions")?
+            .getattr("InvalidOperationError")?
+            .call1(("expected String type, got: null",))?;
+        return Err(PyErr::from_value(exception));
+    }
+    let mut groups: Vec<(&str, Vec<&str>)> = Vec::new();
+    for &(key, name) in MGF_KEYS {
+        if let Some((_, keys)) = groups.iter_mut().find(|(existing, _)| *existing == name) {
+            keys.push(key);
+        } else {
+            groups.push((name, vec![key]));
+        }
+    }
+    for (name, keys) in &groups {
+        for first in 0..keys.len() {
+            for second in first + 1..keys.len() {
+                let a = regex::Regex::new(&format!(r"(?mi)^{}=(.+)$", keys[first])).unwrap();
+                let b = regex::Regex::new(&format!(r"(?mi)^{}=(.+)$", keys[second])).unwrap();
+                let mut count = 0;
+                let mut example = ("", "");
+                for entry in &entries {
+                    if let (Some(left), Some(right)) = (a.captures(entry), b.captures(entry)) {
+                        let values = (
+                            left.get(1).unwrap().as_str(),
+                            right.get(1).unwrap().as_str(),
+                        );
+                        if values.0 != values.1 {
+                            if count == 0 {
+                                example = values;
+                            }
+                            count += 1;
+                        }
+                    }
+                }
+                if count > 0 {
+                    return Err(PyValueError::new_err(format!(
+                        "Mismatch in file {path}: keys '{}' and '{}' both map to '{}' but have different values in {count} entries. Example mismatch: '{}'='{}', '{}'='{}'",
+                        keys[first],
+                        keys[second],
+                        name,
+                        keys[first],
+                        example.0,
+                        keys[second],
+                        example.1
+                    )));
+                }
+            }
+        }
+    }
+    let frame = df!("entry" => entries)
+        .map_err(|error| PyValueError::new_err(error.to_string()))?
+        .lazy();
+    let mut raw: Vec<Expr> = MGF_KEYS
+        .iter()
+        .map(|(key, _)| {
+            col("entry")
+                .str()
+                .extract(lit(format!(r"(?mi)^{}=(.+)$", key)), 1)
+                .alias(&format!("raw_{key}"))
+        })
+        .collect();
+    raw.push(col("entry").str().extract(lit(r"(?mi)^\s*(?:energ(?:y|ies)[^=\n]*|(?:[^M\n]|M[^S\n]|MS[^n\n]|MSn[^_\-\n])[^=\n]*energ(?:y|ies))[^=\n]*=(.+)$"), 1).alias("collision_energy_raw"));
+    let frame = frame.with_columns(raw);
+    let unified: Vec<Expr> = groups
+        .iter()
+        .map(|(name, keys)| {
+            coalesce(
+                &keys
+                    .iter()
+                    .map(|key| col(format!("raw_{key}")))
+                    .collect::<Vec<_>>(),
+            )
+            .alias(*name)
+        })
+        .collect();
+    let raw_names: Vec<String> = MGF_KEYS
+        .iter()
+        .map(|(key, _)| format!("raw_{key}"))
+        .collect();
+    let frame = frame
+        .with_columns(unified)
+        .drop(cols(raw_names))
+        .with_columns([col("name").fill_null(col("title"))])
+        .drop(cols(["title"]));
+    let mut fields = Vec::new();
+    if includes_msn {
+        for key in [
+            "MSn_collision_energies",
+            "MSn_precursor_mzs",
+            "MSn_fragmentation_methods",
+            "MSn_isolation_windows",
+        ] {
+            fields.push(
+                col("entry")
+                    .str()
+                    .extract(lit(format!(r"(?m)^{}=(.+)$", key)), 1)
+                    .alias(&key.to_lowercase()),
+            );
+        }
+    }
+    fields.push(
+        col("entry")
+            .str()
+            .extract_all(lit(r"(?m)^(\d+\.\d+)\s+(\d+\.\d+(?:[eE][+-]?\d+)?)$"))
+            .alias("mz_int_pairs"),
+    );
+    let frame = frame.with_columns(fields).drop(cols(["entry"]));
+    let lower = col("ion_mode").str().to_lowercase();
+    let mut conversions = vec![
+        col("spectype").fill_null(lit("SINGLE_BEST_SCAN")),
+        when(lower.clone().eq(lit("positive")))
+            .then(lit("P"))
+            .when(lower.clone().eq(lit("negative")))
+            .then(lit("N"))
+            .otherwise(lower)
+            .alias("ion_mode"),
+        col("mslevel")
+            .str()
+            .extract(lit(r"(?i)MS?(\d+)"), 1)
+            .fill_null(col("mslevel"))
+            .alias("mslevel"),
+    ];
+    let frame = frame.with_columns(conversions.clone());
+    conversions.clear();
+    for name in [
+        "exact_mass",
+        "rt_seconds",
+        "precursor_mz",
+        "feature_ms1_height",
+        "isolation_window",
+        "precursor_purity",
+        "quality_explained_intensity",
+        "quality_explained_signals",
+        "collision_energy_1",
+        "collision_energy_2",
+        "collision_energy_3",
+        "normalized_collision_energy",
+        "normalized_collision_energy_1",
+        "normalized_collision_energy_2",
+        "normalized_collision_energy_3",
+    ] {
+        conversions.push(col(name).strict_cast(DataType::Float64));
+    }
+    for name in ["charge", "mslevel", "num_peaks"] {
+        conversions.push(col(name).strict_cast(DataType::Int64));
+    }
+    let frame = frame.with_columns(conversions);
+    let spectra: Vec<Expr> = [(0i64, "raw_spectrum_mz"), (1, "raw_spectrum_intensity")]
+        .into_iter()
+        .map(|(index, name)| {
+            col("mz_int_pairs")
+                .list()
+                .eval(
+                    element()
+                        .str()
+                        .replace_all(lit(r"\s+"), lit(" "), false)
+                        .str()
+                        .split(lit(" "))
+                        .list()
+                        .get(lit(index), false)
+                        .strict_cast(DataType::Float64),
+                )
+                .alias(name)
+        })
+        .collect();
+    let mut frame = frame
+        .with_columns(spectra)
+        .drop(cols(["mz_int_pairs"]))
+        .with_columns([col("usi")
+            .str()
+            .strip_chars(lit("[]"))
+            .str()
+            .split(lit(","))
+            .alias("usi")])
+        .with_columns([col("usi").list().len().alias("num_merged_spectra")])
+        .with_columns([col("num_merged_spectra")
+            .eq(lit(1))
+            .alias("is_single_spectra")]);
+    if includes_msn {
+        for key in ["msn_precursor_mzs", "msn_isolation_windows"] {
+            frame = frame.with_columns([when(col(key).is_not_null())
+                .then(
+                    col(key)
+                        .str()
+                        .strip_chars(lit("[]"))
+                        .str()
+                        .split(lit(","))
+                        .list()
+                        .eval(
+                            element()
+                                .str()
+                                .strip_chars(lit(" "))
+                                .strict_cast(DataType::Float64),
+                        ),
+                )
+                .otherwise(lit(NULL))
+                .alias(key)]);
+        }
+        frame = frame.with_columns([when(col("msn_fragmentation_methods").is_not_null())
+            .then(
+                col("msn_fragmentation_methods")
+                    .str()
+                    .strip_chars(lit("[]"))
+                    .str()
+                    .split(lit(","))
+                    .list()
+                    .eval(element().str().strip_chars(lit(" "))),
+            )
+            .otherwise(lit(NULL))
+            .alias("msn_fragmentation_methods")]);
+        let energies = col("msn_collision_energies")
+            .str()
+            .strip_prefix(lit("["))
+            .str()
+            .strip_suffix(lit("]"))
+            .str()
+            .replace_all(lit("],"), lit("]|"), false)
+            .str()
+            .split(lit("|"))
+            .list()
+            .eval(
+                element()
+                    .str()
+                    .strip_prefix(lit("["))
+                    .str()
+                    .strip_suffix(lit("]"))
+                    .str()
+                    .split(lit(","))
+                    .list()
+                    .eval(
+                        element()
+                            .str()
+                            .strip_chars(lit(" "))
+                            .cast(DataType::Float64),
+                    ),
+            );
+        frame = frame.with_columns([when(col("msn_collision_energies").is_not_null())
+            .then(energies)
+            .otherwise(lit(NULL))
+            .alias("msn_collision_energies")]);
+        frame = frame.with_columns([when(col("msn_precursor_mzs").is_not_null())
+            .then(col("msn_precursor_mzs").list().get(lit(-1i64), false))
+            .otherwise(col("precursor_mz"))
+            .alias("precursor_mz")]);
+    }
+    Ok(PyLazyFrame(frame))
+}
+
+#[pyfunction]
+fn native_split_mspec_entries(contents: &str) -> Vec<String> {
+    let splitter = regex::Regex::new(r"\n\s*\n").unwrap();
+    let mut entries: Vec<String> = splitter.split(contents).map(str::to_owned).collect();
+    if entries.last().is_some_and(String::is_empty) {
+        entries.pop();
+    }
+    entries
+}
+
+#[pyfunction]
+fn native_read_all_ms2_files(
+    py: Python<'_>,
+    paths: Vec<String>,
+) -> PyResult<pyo3_polars::PyDataFrame> {
+    use pyo3::exceptions::PyValueError;
+    let frames: Vec<DataFrame> = paths
+        .into_iter()
+        .map(|path| {
+            native_parse_mgf(py, &path, false)?
+                .0
+                .collect()
+                .map_err(|error| PyValueError::new_err(error.to_string()))
+        })
+        .collect::<PyResult<_>>()?;
+    let mut frames = frames.into_iter();
+    let mut result = frames
+        .next()
+        .ok_or_else(|| PyValueError::new_err("cannot concat empty list"))?;
+    for frame in frames {
+        result
+            .vstack_mut(&frame)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    }
+    let result = result
+        .lazy()
+        .filter(col("is_single_spectra").and(col("mslevel").eq(lit(2i64))))
+        .collect()
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    Ok(pyo3_polars::PyDataFrame(result))
+}

@@ -620,3 +620,39 @@ def read_thermo(paths: list[str]) -> list[pl.DataFrame]:
         List of Polars DataFrames, one for each file.
     """
     return read_thermo_files(paths)
+
+
+def formula_adduct_array(expression: pl.Expr) -> pl.Expr:
+    return register_plugin_function(
+        args=[expression],
+        plugin_path=LIB,
+        function_name="formula_adduct_array",
+        is_elementwise=True,
+    )
+
+
+def legacy_formula_array(expression: pl.Expr) -> pl.Expr:
+    return register_plugin_function(
+        args=[expression],
+        plugin_path=LIB,
+        function_name="legacy_formula_array",
+        is_elementwise=True,
+    )
+
+
+def collision_energy_parse(raw: pl.Expr, is_orbitrap: pl.Expr) -> pl.Expr:
+    return register_plugin_function(
+        args=[raw, is_orbitrap],
+        plugin_path=LIB,
+        function_name="collision_energy_parse",
+        is_elementwise=True,
+    )
+
+
+def clean_electronic_noise(masses: pl.Expr, intensities: pl.Expr) -> pl.Expr:
+    return register_plugin_function(
+        args=[masses, intensities],
+        plugin_path=LIB,
+        function_name="clean_electronic_noise",
+        is_elementwise=True,
+    )

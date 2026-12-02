@@ -1,93 +1,109 @@
 name: Build and Publish
 
 on:
-  push:
-    branches: [main]
   pull_request:
     branches: [main]
-  release:
-    types: [created]
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the validated archives to both Conda channels
+        required: true
+        type: boolean
+        default: false
 
 jobs:
   build:
-    name: Build on ${{ matrix.os }}
+    name: Build and test ${{ matrix.platform }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 360
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
-
+        include:
+          - os: ubuntu-latest
+            platform: linux-64
+          - os: windows-2022
+            platform: win-64
+    defaults:
+      run:
+        shell: bash
     steps:
+      - name: Enable long paths on Windows
+        if: runner.os == 'Windows'
+        run: git config --global core.longpaths true
       - uses: actions/checkout@v4
-
-      - name: Install pixi
+      - uses: prefix-dev/setup-pixi@v0.11.3
+        with:
+          pixi-version: v0.84.0
+          run-install: false
+      - name: Build and index the release archive
+        run: pixi publish --to "$GITHUB_WORKSPACE/channel"
+      - name: Verify archive and wheel identities
         run: |
-          curl -fsSL https://pixi.sh/install.sh | bash
-          echo "$HOME/.pixi/bin" >> $GITHUB_PATH
-        shell: bash
-
-      - name: Show pixi version
-        run: pixi --version
-
-      - name: Install testing environment
-        run: pixi install -e testing
-
-      - name: Run tests
-        run: pixi run -e testing test
-
-      - name: Build package
-        run: pixi build
-        shell: bash
-
-      - name: Upload wheel artifacts
-        uses: actions/upload-artifact@v4
+          set -euo pipefail
+          mkdir -p release-artifacts
+          mapfile -t archives < <(find channel/${{ matrix.platform }} -maxdepth 1 -name 'hrms_utils-0.11.0-*.conda')
+          mapfile -t wheels < <(find dist -maxdepth 1 -name 'hrms_utils-0.11.0-*.whl')
+          test "${#archives[@]}" -eq 1
+          test "${#wheels[@]}" -eq 1
+          cp "${archives[0]}" "${wheels[0]}" release-artifacts/
+          (cd release-artifacts && sha256sum *.conda > SHA256SUMS)
+      - name: Test the installed archive on supported Python versions
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          mapfile -t archives < <(find "$GITHUB_WORKSPACE/channel/${{ matrix.platform }}" -maxdepth 1 -name 'hrms_utils-0.11.0-*.conda')
+          test "${#archives[@]}" -eq 1
+          for version in 3.12 3.13 3.14; do
+            pixi exec -c "$GITHUB_WORKSPACE/channel" -c conda-forge -c bioconda -s 'hrms_utils==0.11.0' -s "python=$version" python "$GITHUB_WORKSPACE/recipe/check_release.py" "${archives[0]}" '${{ matrix.platform }}'
+          done
+      - name: Regression tests against the installed archive
+        run: |
+          exclusions=()
+          if [ ! -d packages/msdial ]; then
+            exclusions+=(--deselect=tests/formats/test_msdial_cli.py::test_find_msdial_executable --deselect=tests/formats/test_msdial_cli.py::test_run_msdial_with_custom_config)
+          fi
+          if [ ! -d tests/data/mzmls/positive ]; then
+            exclusions+=(--deselect=tests/formats/test_msdial_cli.py::test_nonexistent_params_file_raises_error)
+          fi
+          pixi exec -c "$GITHUB_WORKSPACE/channel" -c conda-forge -c bioconda -s 'hrms_utils==0.11.0' -s 'pytest>=8.4.2,<9' -s 'numba>=0.61.0' -s optuna -s marimo python -m pytest tests/hrms_core tests/test_msdial_annotation.py tests/formats/test_spectral_library.py tests/formats/test_msdial_cli.py tests/test_installed_workflow_api.py tests/test_model_pipeline_options.py tests/test_isotope_model.py experiments/source_fragment_recovery/test_source_fragment_recovery.py "${exclusions[@]}"
+      - uses: actions/upload-artifact@v4
         with:
-          name: dist-${{ matrix.os }}
-          path: dist
-
-      - name: Upload conda artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: conda-dist-${{ matrix.os }}
-          path: |
-            **/*.conda
+          name: release-${{ matrix.platform }}
+          path: release-artifacts/*
+          if-no-files-found: error
 
   publish:
-    name: Publish
     needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    if: github.event_name == 'release' && github.event.action == 'created'
-
     steps:
-      - name: Download all wheel artifacts
-        uses: actions/download-artifact@v4
+      - uses: prefix-dev/setup-pixi@v0.11.3
         with:
-          path: dist
-          pattern: dist-*
-          merge-multiple: true
-
-      - name: Publish to PyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
+          pixi-version: v0.84.0
+          run-install: false
+      - uses: actions/download-artifact@v4
         with:
-          password: ${{ secrets.PYPI_API_TOKEN }}
-
-      - name: Download all conda artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: conda-dist
-          pattern: conda-dist-*
-          merge-multiple: true
-
-      - name: Install pixi
-        run: |
-          curl -fsSL https://pixi.sh/install.sh | bash
-          echo "$HOME/.pixi/bin" >> $GITHUB_PATH
+          pattern: release-*
+          path: release-artifacts
+      - name: Verify checksums and upload the exact tested archives
         shell: bash
-
-      - name: Publish to prefix.dev and Anaconda.org
+        env:
+          PREFIX_API_KEY: ${{ secrets.PREFIX_API_KEY }}
+          ANACONDA_API_KEY: ${{ secrets.ANACONDA_API_TOKEN }}
         run: |
-          for package in conda-dist/**/*.conda; do
-            pixi run publish-prefix --api-key "${{ secrets.PREFIX_API_KEY }}" "$package"
-            pixi run publish-anaconda --api-key "${{ secrets.ANACONDA_API_KEY }}" "$package"
+          set -euo pipefail
+          for platform in linux-64 win-64; do
+            cd "$GITHUB_WORKSPACE/release-artifacts/release-$platform"
+            mapfile -t archives < <(find . -maxdepth 1 -name 'hrms_utils-0.11.0-*.conda')
+            test "${#archives[@]}" -eq 1
+            test "$(wc -l < SHA256SUMS)" -eq 1
+            test "$(awk '{print $2}' SHA256SUMS)" = "${archives[0]#./}"
+            sha256sum -c SHA256SUMS
           done
-        shell: bash
+          for platform in linux-64 win-64; do
+            cd "$GITHUB_WORKSPACE/release-artifacts/release-$platform"
+            mapfile -t archives < <(find . -maxdepth 1 -name 'hrms_utils-0.11.0-*.conda')
+            pixi upload prefix --channel nir-cohen "${archives[0]}"
+            pixi upload anaconda --owner Nir_Cohen --channel main "${archives[0]}"
+          done

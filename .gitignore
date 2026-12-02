@@ -53,3 +53,5 @@ experiments/spectral_information/msdial_output/
 src/.cargo/config.toml
 MSDIAL/
 analysis/
+
+/native_dependencies/COSMolKit/

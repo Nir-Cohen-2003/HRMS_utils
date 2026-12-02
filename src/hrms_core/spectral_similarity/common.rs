@@ -28,9 +28,9 @@ impl Spectrum {
         if let Some(w_series) = weight_series {
             let w_ca = w_series.f64()?;
             let peaks: Vec<Peak> = mz_ca
-                .into_iter()
-                .zip(int_ca.into_iter())
-                .zip(w_ca.into_iter())
+                .iter()
+                .zip(int_ca.iter())
+                .zip(w_ca.iter())
                 .filter_map(
                     |((mz_opt, int_opt), w_opt)| match (mz_opt, int_opt, w_opt) {
                         (Some(mz), Some(intensity), Some(weight)) => Some(Peak {
@@ -46,8 +46,8 @@ impl Spectrum {
         }
 
         let peaks: Vec<Peak> = mz_ca
-            .into_iter()
-            .zip(int_ca.into_iter())
+            .iter()
+            .zip(int_ca.iter())
             .filter_map(|(mz_opt, int_opt)| match (mz_opt, int_opt) {
                 (Some(mz), Some(intensity)) => Some(Peak {
                     mz,

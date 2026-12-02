@@ -33,8 +33,8 @@ pub fn tree_spectral_info_score(
     let precursors_ca: &ChunkedArray<FixedSizeListType> = precursor_series.array()?;
     let fragments_ca: &ChunkedArray<ListType> = fragments_series.list()?;
 
-    let precursor_vec: Vec<Series> = precursors_ca.into_no_null_iter().collect();
-    let fragments_vec: Vec<Series> = fragments_ca.into_no_null_iter().collect();
+    let precursor_vec: Vec<Series> = precursors_ca.series_iter().map(|value| value.expect("precursor formula must not be null")).collect();
+    let fragments_vec: Vec<Series> = fragments_ca.no_null_series_iter().collect();
 
     let distance_metric = kwargs.distance_metric;
     let ignore_hydrogens = kwargs.ignore_hydrogens;
@@ -45,14 +45,14 @@ pub fn tree_spectral_info_score(
         .enumerate()
         .map(|(index, (precursor_s, fragments_s))| {
             let precursor_ca: &ChunkedArray<Float64Type> = precursor_s.f64().unwrap();
-            let precursor_vec: Vec<f64> = precursor_ca.into_no_null_iter().collect();
+            let precursor_vec: Vec<f64> = precursor_ca.no_null_iter().collect();
 
             let fragments_list: &ChunkedArray<FixedSizeListType> = fragments_s.array().unwrap();
             let mut fragments_flat: Vec<f64> = Vec::new();
-            for fragment_series_opt in fragments_list.clone().into_iter() {
+            for fragment_series_opt in fragments_list.series_iter() {
                 if let Some(fragment_series) = fragment_series_opt {
                     let fragment_ca: &ChunkedArray<Float64Type> = fragment_series.f64().unwrap();
-                    fragments_flat.extend(fragment_ca.into_no_null_iter());
+                    fragments_flat.extend(fragment_ca.no_null_iter());
                 }
             }
 
@@ -101,8 +101,8 @@ pub fn tree_spectral_info_score_per_fragment(
     let precursors_ca: &ChunkedArray<FixedSizeListType> = precursor_series.array()?;
     let fragments_ca: &ChunkedArray<ListType> = fragments_series.list()?;
 
-    let precursor_vec: Vec<Series> = precursors_ca.into_no_null_iter().collect();
-    let fragments_vec: Vec<Series> = fragments_ca.into_no_null_iter().collect();
+    let precursor_vec: Vec<Series> = precursors_ca.series_iter().map(|value| value.expect("precursor formula must not be null")).collect();
+    let fragments_vec: Vec<Series> = fragments_ca.no_null_series_iter().collect();
 
     let distance_metric = kwargs.distance_metric;
     let ignore_hydrogens = kwargs.ignore_hydrogens;
@@ -113,14 +113,14 @@ pub fn tree_spectral_info_score_per_fragment(
         .enumerate()
         .map(|(index, (precursor_s, fragments_s))| {
             let precursor_ca: &ChunkedArray<Float64Type> = precursor_s.f64().unwrap();
-            let precursor_vec: Vec<f64> = precursor_ca.into_no_null_iter().collect();
+            let precursor_vec: Vec<f64> = precursor_ca.no_null_iter().collect();
 
             let fragments_list: &ChunkedArray<FixedSizeListType> = fragments_s.array().unwrap();
             let mut fragments_flat: Vec<f64> = Vec::new();
-            for fragment_series_opt in fragments_list.clone().into_iter() {
+            for fragment_series_opt in fragments_list.series_iter() {
                 if let Some(fragment_series) = fragment_series_opt {
                     let fragment_ca: &ChunkedArray<Float64Type> = fragment_series.f64().unwrap();
-                    fragments_flat.extend(fragment_ca.into_no_null_iter());
+                    fragments_flat.extend(fragment_ca.no_null_iter());
                 } else {
                     fragments_flat.extend(vec![0.0; NUM_ELEMENTS]);
                 }

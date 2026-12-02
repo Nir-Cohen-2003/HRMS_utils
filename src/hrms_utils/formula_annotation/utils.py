@@ -4,6 +4,8 @@ import polars as pl
 import math
 from functools import lru_cache
 from typing import TypeVar, overload, cast
+from .._internal import native_formula_adduct_counts, native_clean_formula_counts
+from ..hrms_core import legacy_formula_array
 
 from .element_table import (
     NUM_ELEMENTS,
@@ -58,48 +60,11 @@ def get_precursor_ion_formula_array(entry):
 #gets a formula string, returns an array of the elements in the formula, can handle +- in formula.
 @lru_cache(maxsize = None)
 def format_formula_string_to_array(raw_formula : str) -> np.ndarray:
-    global clean_formula_pattern
-    main = re.search(clean_formula_pattern, raw_formula)
-    if main is None:
-        return np.zeros(NUM_ELEMENTS, dtype=formula_array_element_dtype)
-
-    main = main.group()
-    formula_array = clean_formula_string_to_array(main)
-    add = re.search(r'[+]\d?'+clean_formula_pattern, raw_formula)
-    if add is not None:
-        add = add.group()
-        multiplier = re.search(r'^\+(\d+)', add)
-        if multiplier is not None:
-            multiplier = int(multiplier.group(1))
-            formula_array = formula_array + multiplier*clean_formula_string_to_array(add)
-        else:
-            formula_array = formula_array + clean_formula_string_to_array(add)
-    sub = re.search(r'[-]\d?'+clean_formula_pattern, raw_formula)
-    if sub is not None:
-        sub = sub.group()
-        multiplier = re.search(r'^\-(\d+)', sub)
-        if multiplier is not None:
-            multiplier = int(multiplier.group(1))
-            formula_array = formula_array - multiplier*clean_formula_string_to_array(sub)
-        else:
-            formula_array = formula_array - clean_formula_string_to_array(sub)
-    return formula_array
+    return np.asarray(native_formula_adduct_counts(raw_formula), dtype=formula_array_element_dtype)
 
 @lru_cache(maxsize = None)
 def clean_formula_string_to_array(formula: str) -> np.ndarray:
-    element_array = np.zeros(NUM_ELEMENTS, dtype=formula_array_element_dtype)
-    for i, element in enumerate(ELEMENT_SYMBOLS):
-        regex = ELEMENT_REGEXES[i]
-        element_and_num = re.search(regex, formula)
-        if element_and_num is not None:
-            element_number = re.search(r'\d+', element_and_num.group())
-            if element_number is not None:
-                element_array[i] = int(element_number.group())
-            else:
-                element_array[i] = 1
-        else:
-            element_array[i] = 0
-    return element_array
+    return np.asarray(native_clean_formula_counts(formula), dtype=formula_array_element_dtype)
 
 T = TypeVar("T", pl.DataFrame, pl.LazyFrame)
 
@@ -110,20 +75,6 @@ T = TypeVar("T", pl.DataFrame, pl.LazyFrame)
 
 def formula_to_array(df: T, input_col_name: str, output_col_name: str) -> T:
    
-    regex_expressions = []
-    for i, element in enumerate(ELEMENT_SYMBOLS):
-        regex = ELEMENT_REGEXES[i]
-        extract_pattern = regex.replace(r'(\d+|[A-Z]|$){1}', r'(\d*)')
-        regex_expressions.append(
-            pl.when(pl.col(input_col_name).str.contains(regex))
-            .then(
-                pl.col(input_col_name).str.extract(extract_pattern, 1)
-                .str.replace_all('^$', '1')
-                .str.to_integer(strict=False)
-            )
-            .otherwise(0)
-            .alias(element)
-        )
     if isinstance(df, pl.DataFrame):
         lf = df.lazy()
         eager = True
@@ -132,11 +83,8 @@ def formula_to_array(df: T, input_col_name: str, output_col_name: str) -> T:
         eager = False
     else:
         raise TypeError(f"In function 'formula_to_array', df must be a Polars DataFrame or LazyFrame, got {type(df)}")
-    result = lf.with_columns(*regex_expressions)
-    result = result.with_columns(
-        pl.concat_list([pl.col(e) for e in ELEMENT_SYMBOLS]).list.to_array(NUM_ELEMENTS).alias(output_col_name)
-    )
-    result = result.drop(list(ELEMENT_SYMBOLS))
+    result = lf.with_columns(legacy_formula_array(pl.col(input_col_name)).alias(output_col_name))
+    result = result.drop(list(ELEMENT_SYMBOLS), strict=False)
     if eager:
         result = result.collect(engine="streaming")
     return cast(T, result) # this simply tells the type checker that result is of type T, which we know. the eager check above ensures we return the correct type.

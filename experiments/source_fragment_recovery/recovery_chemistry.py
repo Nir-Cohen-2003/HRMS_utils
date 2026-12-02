@@ -7,11 +7,11 @@ import re
 import numpy as np
 import numpy.typing as npt
 import polars as pl
-from rdkit import Chem
+from hrms_utils._internal import native_enumerate_parents
 
 from hrms_utils.formula_annotation.element_table import ELEMENT_SYMBOLS
 from hrms_utils.formula_annotation.utils import formula_to_array
-from parallel_rdkit import smiles_to_formula
+from hrms_utils.formats._smiles_formula import smiles_to_formula
 
 FormulaVector = npt.NDArray[np.int64]  # shape: (12,)
 FORMULA_WIDTH = 12
@@ -29,7 +29,7 @@ _FORMULA_PATTERN = _TOKEN_PATTERN
 @dataclass(frozen=True)
 class ValidatedParent:
     original_smiles: str | None
-    molecule: Chem.Mol | None
+    molecule: str | None
     eligibility_reason: str | None
     canonical_smiles: str | None
 
@@ -350,20 +350,8 @@ def _candidate_frame(records: list[dict[str, object]]) -> pl.DataFrame:
 
 
 def validate_parent_structure(parent_smiles: str | None) -> ValidatedParent:
-    if parent_smiles is None or not str(parent_smiles).strip():
-        return ValidatedParent(parent_smiles, None, "missing_smiles", None)
-    molecule = Chem.MolFromSmiles(str(parent_smiles))
-    if molecule is None:
-        return ValidatedParent(parent_smiles, None, "invalid_smiles", None)
-    if len(Chem.GetMolFrags(molecule)) != 1:
-        return ValidatedParent(parent_smiles, None, "disconnected_parent", None)
-    for atom in molecule.GetAtoms():
-        # Boron is intentionally excluded: the twelve-element formula backend has no B slot.
-        if atom.GetAtomicNum() not in {1, 6, 7, 8, 9, 11, 15, 16, 17, 19, 35, 53}:
-            return ValidatedParent(parent_smiles, None, "unsupported_structure", None)
-        if atom.GetIsotope() or atom.GetNumRadicalElectrons():
-            return ValidatedParent(parent_smiles, None, "unsupported_structure", None)
-    return ValidatedParent(parent_smiles, molecule, None, Chem.MolToSmiles(molecule, isomericSmiles=True))
+    reason, canonical, _, _, _, _, _ = native_enumerate_parents([parent_smiles])[0]
+    return ValidatedParent(parent_smiles, parent_smiles if reason is None else None, reason, canonical)
 
 
 def build_parent_graph_formula_lookup(validated_parent_smiles: pl.Series) -> pl.DataFrame:
@@ -372,39 +360,22 @@ def build_parent_graph_formula_lookup(validated_parent_smiles: pl.Series) -> pl.
         return pl.DataFrame(schema={"smiles": pl.String, "parent_graph_formula_array": pl.Array(pl.Int64, 12)})
     formula = smiles_to_formula(pl.Series("smiles", values))
     if len(formula) != len(values) or formula.dtype != pl.Array(pl.Int64, FORMULA_WIDTH):
-        raise RuntimeError("parallel_rdkit returned an invalid parent formula contract")
+        raise RuntimeError("COSMolKit returned an invalid parent formula contract")
     if any(int(np.asarray(value).sum()) <= 0 or np.any(np.asarray(value) < 0) for value in formula.to_list()):
-        raise RuntimeError("parallel_rdkit returned an invalid formula for a validated parent graph")
+        raise RuntimeError("COSMolKit returned an invalid formula for a validated parent graph")
     return pl.DataFrame({"smiles": values, "parent_graph_formula_array": formula})
 
 
-def eligible_bond_indices(parent: Chem.Mol) -> list[int]:
-    return [bond.GetIdx() for bond in parent.GetBonds() if bond.GetBondType() == Chem.BondType.SINGLE and not bond.IsInRing() and bond.GetBeginAtom().GetAtomicNum() > 1 and bond.GetEndAtom().GetAtomicNum() > 1]
+def eligible_bond_indices(parent: str) -> list[int]:
+    enumeration = enumerate_parent_components(parent)
+    return sorted({component.bond_index for component in enumeration.components})
 
 
-def enumerate_parent_components(parent: Chem.Mol) -> ParentEnumeration:
-    eligible = eligible_bond_indices(parent)
-    failures = radicals = 0
-    components: list[FragmentComponent] = []
-    for index in eligible:
-        bond = parent.GetBondWithIdx(index)
-        endpoints = tuple(sorted((bond.GetBeginAtomIdx(), bond.GetEndAtomIdx())))
-        mapping: list[tuple[int, ...]] = []
-        try:
-            cut = Chem.FragmentOnBonds(parent, [index], addDummies=False)
-            fragments = Chem.GetMolFrags(cut, asMols=True, sanitizeFrags=True, fragsMolAtomMapping=mapping)
-            if len(fragments) != 2:
-                failures += 1
-                continue
-            if any(sum(atom.GetNumRadicalElectrons() for atom in fragment.GetAtoms()) for fragment in fragments):
-                radicals += 1
-                continue
-            smiles = [Chem.MolToSmiles(fragment, canonical=True, isomericSmiles=True) for fragment in fragments]
-            for component_index, fragment in enumerate(fragments):
-                components.append(FragmentComponent(index, endpoints, component_index, smiles[component_index], smiles[1 - component_index], Chem.GetFormalCharge(fragment)))
-        except (Chem.rdchem.KekulizeException, Chem.rdchem.AtomValenceException, RuntimeError, ValueError):
-            failures += 1
-    return ParentEnumeration(len(eligible), failures, radicals, components)
+def enumerate_parent_components(parent: str) -> ParentEnumeration:
+    reason, _, _, eligible, failures, radicals, components = native_enumerate_parents([parent])[0]
+    if reason is not None:
+        raise ValueError(f"Cannot enumerate parent: {reason}")
+    return ParentEnumeration(eligible, failures, radicals, [FragmentComponent(index, tuple(atoms), component_index, smiles, companion, charge) for index, atoms, component_index, smiles, companion, charge in components])
 
 
 def build_component_formula_lookup(component_smiles: pl.Series) -> pl.DataFrame:
@@ -413,9 +384,9 @@ def build_component_formula_lookup(component_smiles: pl.Series) -> pl.DataFrame:
         return pl.DataFrame(schema={"component_smiles": pl.String, "component_formula_array": pl.Array(pl.Int64, 12)})
     formula = smiles_to_formula(pl.Series("smiles", values))
     if len(formula) != len(values) or formula.dtype != pl.Array(pl.Int64, FORMULA_WIDTH):
-        raise RuntimeError("parallel_rdkit returned an invalid component formula contract")
+        raise RuntimeError("COSMolKit returned an invalid component formula contract")
     if any(int(np.asarray(value).sum()) <= 0 or np.any(np.asarray(value) < 0) for value in formula.to_list()):
-        raise RuntimeError("parallel_rdkit returned an invalid formula for a validated fragment")
+        raise RuntimeError("COSMolKit returned an invalid formula for a validated fragment")
     return pl.DataFrame({"component_smiles": values, "component_formula_array": formula})
 
 
@@ -424,7 +395,9 @@ def recover_candidate_structures(candidates: pl.DataFrame) -> pl.DataFrame:
     if candidates.is_empty():
         return candidates
     distinct_smiles = candidates.filter(pl.col("smiles").is_not_null()).select("smiles").unique()
-    validated = {value: validate_parent_structure(value) for value in distinct_smiles.get_column("smiles").to_list()}
+    values = distinct_smiles.get_column("smiles").to_list()
+    native_parents = dict(zip(values, native_enumerate_parents(values)))
+    validated = {value: ValidatedParent(value, value if record[0] is None else None, record[0], record[1]) for value, record in native_parents.items()}
     validation_lookup = pl.DataFrame({
         "smiles": list(validated),
         "_parent_validation_reason": [record.eligibility_reason for record in validated.values()],
@@ -432,7 +405,7 @@ def recover_candidate_structures(candidates: pl.DataFrame) -> pl.DataFrame:
     valid_smiles = [value for value, record in validated.items() if record.molecule is not None]
     graph_lookup = build_parent_graph_formula_lookup(pl.Series("smiles", valid_smiles))
     if len(graph_lookup) != len(valid_smiles):
-        raise RuntimeError("parallel_rdkit returned incomplete parent graph formulas")
+        raise RuntimeError("COSMolKit returned incomplete parent graph formulas")
     working = candidates.join(validation_lookup, on="smiles", how="left").join(graph_lookup.rename({"parent_graph_formula_array": "_graph_formula"}), on="smiles", how="left")
     parent_formula_matches = pl.col("parent_formula_used_array") == pl.col("_graph_formula")
     working = working.with_columns(
@@ -454,9 +427,9 @@ def recover_candidate_structures(candidates: pl.DataFrame) -> pl.DataFrame:
     ).drop("_parent_validation_reason", "_graph_formula")
     exact_smiles = working.filter(pl.col("eligibility_status") == "eligible").select("smiles").unique().get_column("smiles").to_list()
     enumerations = {
-        value: enumerate_parent_components(validated[value].molecule)
+        value: ParentEnumeration(record[3], record[4], record[5], [FragmentComponent(index, tuple(atoms), component_index, smiles, companion, charge) for index, atoms, component_index, smiles, companion, charge in record[6]])
         for value in exact_smiles
-        if validated[value].molecule is not None
+        if (record := native_parents[value])[0] is None
     }
     enumeration_records = [{
         "smiles": value, "eligible_bond_count": enumeration.eligible_bond_count,

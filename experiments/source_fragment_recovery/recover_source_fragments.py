@@ -11,7 +11,7 @@ from typing import Any
 
 import numpy as np
 import polars as pl
-from rdkit import rdBase
+from hrms_utils._internal import MsReadyAudit, native_cosmolkit_version
 
 from compare_library import SimilarityConfiguration, _with_status, attach_structure_identities, build_structure_identity_lookup, compare_same_compound_spectra, spectrum_status_expression
 from recovery_chemistry import normalize_precursor_types, parse_source_loss_precursors, prepare_source_candidates, recover_candidate_structures
@@ -67,7 +67,7 @@ def load_library(configuration: ExperimentConfiguration) -> pl.LazyFrame:
         if dtype == pl.Null:
             continue
         if isinstance(dtype, pl.Array):
-            if dtype.width != 12 or dtype.inner not in {pl.Int8, pl.Int16, pl.Int32, pl.Int64, pl.UInt8, pl.UInt16, pl.UInt32, pl.UInt64}:
+            if dtype.size != 12 or dtype.inner not in {pl.Int8, pl.Int16, pl.Int32, pl.Int64, pl.UInt8, pl.UInt16, pl.UInt32, pl.UInt64}:
                 errors.append(f"{column} must be an integer Array width 12, got {dtype}")
         else:
             errors.append(f"{column} must be an integer Array width 12, got {dtype}")
@@ -212,8 +212,7 @@ def build_distribution_report(results: pl.DataFrame, configuration: ExperimentCo
     actual_pairs = int(sum(int(row.get("actual_pair_count", 0)) for row in diagnostics_rows))
     maximum_chunk = max((int(row.get("actual_pair_count", 0)) for row in diagnostics_rows), default=0)
     return {
-        "rdkit_version": rdBase.rdkitVersion,
-        "parallel_rdkit_version": "local-build-version-unavailable",
+        "cosmolkit_version": native_cosmolkit_version(),
         "configuration": {"library_path": str(configuration.library_path), "output_path": str(configuration.output_path), **asdict(configuration.similarity)},
         "formula_order": ["H", "C", "N", "O", "F", "Na", "P", "S", "Cl", "K", "Br", "I"],
         "total_input_rows": total_input_rows,
@@ -248,7 +247,7 @@ def build_distribution_report(results: pl.DataFrame, configuration: ExperimentCo
         "pair_diagnostics": diagnostics_rows,
         "candidate_rule": "strict source loss; one heavy-atom non-ring single-bond capped cut; exact metadata/graph P agreement and exact P-L component equality",
         "precursor_policy": {"permitted_source_loss_prefixes": ["M", "M+H", "M-H", "M+Na", "M+K", "M+NH4", "M+Cl", "M+FA-H", "M+CHO2"], "ordinary_bodies_include": ["M-H2O-H"], "dehydration_prefixes_rejected": True},
-        "capped_component_hypothesis": "RDKit no-dummy capped components generally sum to P+H2; dropped component need not equal literal loss",
+        "fragmentation_profile": "COSMolKit source-indexed cuts and sanitized components",
         "comparison_policy": "recomputed base InChIKey, same ion mode and MS2 by default; deterministic smallest library row ID tie",
         "viability_note": "Unmatched recoveries are only absent keys in the supplied library, not verified new compounds or proven mechanisms.",
     }
@@ -292,7 +291,12 @@ def run_experiment(configuration: ExperimentConfiguration) -> pl.DataFrame:
     all_smiles = library_frame.get_column("smiles")
     recovered = candidates.filter(pl.col("recovered_smiles_raw").is_not_null()).get_column("recovered_smiles_raw")
     identity = build_structure_identity_lookup(pl.concat([all_smiles, recovered]))
-    candidates, library_with_identity = attach_structure_identities(candidates, library_frame, identity)
+    msready_audit = MsReadyAudit(str(configuration.output_path))
+    candidates, library_with_identity = attach_structure_identities(candidates, library_frame, identity, msready_audit)
+    audit_result = msready_audit.finish()
+    if audit_result is not None:
+        import logging
+        logging.getLogger(__name__).warning("Discarded %s rows with multiple MSReady products; report: %s", *audit_result)
     input_has_mslevel = "mslevel" in library_frame.columns
     library_with_status = library_with_identity.with_columns(spectrum_status_expression(configuration.similarity, input_has_mslevel).alias("source_spectrum_status"))
     candidates_with_status = _with_status(candidates, configuration.similarity, input_has_mslevel)

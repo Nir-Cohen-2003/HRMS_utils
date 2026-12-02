@@ -1,0 +1,943 @@
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use cosmolkit::{Molecule, MsReadyParams, msready_from_smiles};
+use pyo3::prelude::*;
+use rayon::prelude::*;
+
+const ELEMENTS: [&str; 12] = [
+    "H", "C", "N", "O", "F", "Na", "P", "S", "Cl", "K", "Br", "I",
+];
+static REPORT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Debug)]
+pub struct ChemistryProperties {
+    pub canonical_smiles: String,
+    pub inchi: Option<String>,
+    pub inchikey: Option<String>,
+    pub formula_counts: [i64; 12],
+    pub exact_mass: Option<f64>,
+}
+
+#[derive(Clone, Debug)]
+pub enum ChemistryOutcome {
+    Missing,
+    Failure(String),
+    UnsupportedElements(ChemistryProperties),
+    Success(ChemistryProperties),
+}
+
+#[derive(Clone, Debug)]
+pub enum MsReadyOutcome {
+    Missing,
+    Failure(String),
+    NoEligible,
+    Singleton(ChemistryProperties),
+    Multiple {
+        submitted_smiles: String,
+        debug_payload: String,
+    },
+}
+
+fn formula_counts(formula: &str) -> Result<[i64; 12], String> {
+    let bytes = formula.as_bytes();
+    let mut counts = [0_i64; 12];
+    let mut index = 0;
+    while index < bytes.len() {
+        if !bytes[index].is_ascii_uppercase() {
+            if matches!(bytes[index], b'+' | b'-')
+                && bytes[index + 1..].iter().all(u8::is_ascii_digit)
+            {
+                break;
+            }
+            return Err(format!(
+                "Invalid molecular formula {formula:?} at byte {index}"
+            ));
+        }
+        let start = index;
+        index += 1;
+        if index < bytes.len() && bytes[index].is_ascii_lowercase() {
+            index += 1;
+        }
+        let symbol = &formula[start..index];
+        let start_count = index;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+        }
+        let count = if start_count == index {
+            1
+        } else {
+            formula[start_count..index]
+                .parse::<i64>()
+                .map_err(|error| format!("Invalid molecular formula {formula:?}: {error}"))?
+        };
+        if let Some(position) = ELEMENTS.iter().position(|element| *element == symbol) {
+            counts[position] = counts[position]
+                .checked_add(count)
+                .ok_or_else(|| format!("Molecular formula count overflow: {formula:?}"))?;
+        }
+    }
+    Ok(counts)
+}
+
+fn molecule_properties(molecule: &Molecule) -> Result<ChemistryProperties, String> {
+    let canonical_smiles = molecule.to_smiles().map_err(|error| error.to_string())?;
+    let canonical_smiles =
+        String::from_utf8(canonical_smiles.into_bytes()).map_err(|error| error.to_string())?;
+    let formula = molecule
+        .molecular_formula()
+        .map_err(|error| error.to_string())?;
+    Ok(ChemistryProperties {
+        canonical_smiles,
+        inchi: molecule.to_inchi().ok(),
+        inchikey: molecule.to_inchi_key().ok(),
+        formula_counts: formula_counts(&formula)?,
+        exact_mass: molecule.exact_molecular_weight().ok(),
+    })
+}
+
+pub fn inchi_to_smiles(inputs: &[Option<String>]) -> Vec<Option<String>> {
+    inputs
+        .par_iter()
+        .map(|input| {
+            let molecule = Molecule::from_inchi(input.as_deref()?).ok()?;
+            String::from_utf8(molecule.to_smiles().ok()?.into_bytes()).ok()
+        })
+        .collect()
+}
+
+pub fn smiles_to_properties(inputs: &[Option<String>]) -> Vec<ChemistryOutcome> {
+    inputs
+        .par_iter()
+        .map(|input| {
+            let Some(smiles) = input.as_deref() else {
+                return ChemistryOutcome::Missing;
+            };
+            let molecule = match Molecule::from_smiles(smiles) {
+                Ok(molecule) => molecule,
+                Err(error) => return ChemistryOutcome::Failure(error.to_string()),
+            };
+            let unsupported = molecule.atoms().iter().any(|atom| {
+                ![1, 6, 7, 8, 9, 11, 15, 16, 17, 19, 35, 53].contains(&atom.atomic_number())
+            });
+            match molecule_properties(&molecule) {
+                Ok(properties) if unsupported => ChemistryOutcome::UnsupportedElements(properties),
+                Ok(properties) => ChemistryOutcome::Success(properties),
+                Err(error) => ChemistryOutcome::Failure(error),
+            }
+        })
+        .collect()
+}
+
+pub fn msready(inputs: &[Option<String>]) -> Vec<MsReadyOutcome> {
+    inputs
+        .par_iter()
+        .map(|input| {
+            let Some(smiles) = input.as_deref() else {
+                return MsReadyOutcome::Missing;
+            };
+            let result = match msready_from_smiles(smiles, &MsReadyParams::default()) {
+                Ok(result) => result,
+                Err(error) => return MsReadyOutcome::Failure(format!("{error:#?}")),
+            };
+            match result.products() {
+                [] => MsReadyOutcome::NoEligible,
+                [product] => {
+                    let molecule = match Molecule::from_smiles(&product.canonical_smiles) {
+                        Ok(molecule) => molecule,
+                        Err(error) => return MsReadyOutcome::Failure(error.to_string()),
+                    };
+                    match molecule_properties(&molecule) {
+                        Ok(mut properties) => {
+                            properties.canonical_smiles = product.canonical_smiles.clone();
+                            properties.inchi = Some(product.inchi.clone());
+                            properties.inchikey = Some(product.inchi_key.clone());
+                            MsReadyOutcome::Singleton(properties)
+                        }
+                        Err(error) => MsReadyOutcome::Failure(error),
+                    }
+                }
+                _ => MsReadyOutcome::Multiple {
+                    submitted_smiles: smiles.to_owned(),
+                    debug_payload: format!("{result:#?}"),
+                },
+            }
+        })
+        .collect()
+}
+
+pub struct MsReadyAudit {
+    directory: PathBuf,
+    stem: String,
+    writer: Option<BufWriter<File>>,
+    path: Option<PathBuf>,
+    count: usize,
+}
+
+impl MsReadyAudit {
+    pub fn new(output: Option<&Path>) -> io::Result<Self> {
+        let (directory, stem) = match output {
+            Some(path) => (
+                path.parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .unwrap_or(Path::new(".")),
+                path.file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .unwrap_or("msready"),
+            ),
+            None => (Path::new("."), "msready"),
+        };
+        Ok(Self {
+            directory: directory.canonicalize()?,
+            stem: stem.to_owned(),
+            writer: None,
+            path: None,
+            count: 0,
+        })
+    }
+
+    pub fn record(
+        &mut self,
+        relation: &str,
+        row_id: &str,
+        original_smiles: Option<&str>,
+        submitted_smiles: &str,
+        debug_payload: &str,
+    ) -> io::Result<()> {
+        if self.writer.is_none() {
+            loop {
+                let sequence = REPORT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+                let timestamp = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_err(io::Error::other)?
+                    .as_nanos();
+                let path = self.directory.join(format!(
+                    "{}.msready.{}.{}.{}.txt",
+                    self.stem,
+                    std::process::id(),
+                    timestamp,
+                    sequence
+                ));
+                match OpenOptions::new().write(true).create_new(true).open(&path) {
+                    Ok(file) => {
+                        self.path = Some(path);
+                        self.writer = Some(BufWriter::new(file));
+                        break;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        writeln!(
+            self.writer.as_mut().expect("report writer initialized"),
+            "relation={relation:?}\nrow_id={row_id:?}\noriginal_smiles={original_smiles:?}\nsubmitted_smiles={submitted_smiles:?}\nnative_result={debug_payload:?}\n"
+        )?;
+        self.count += 1;
+        Ok(())
+    }
+
+    pub fn finish(&mut self) -> io::Result<Option<(usize, PathBuf)>> {
+        if let Some(writer) = self.writer.as_mut() {
+            writer.flush()?;
+        }
+        Ok(self.path.as_ref().map(|path| (self.count, path.clone())))
+    }
+}
+
+pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_function(wrap_pyfunction!(native_smiles_to_properties, module)?)?;
+    module.add_function(wrap_pyfunction!(native_inchi_to_smiles, module)?)?;
+    module.add_function(wrap_pyfunction!(native_msready, module)?)?;
+    module.add_class::<PyMsReadyAudit>()?;
+    module.add_function(wrap_pyfunction!(native_enumerate_parents, module)?)?;
+    module.add_function(wrap_pyfunction!(native_cosmolkit_version, module)?)?;
+    module.add_function(wrap_pyfunction!(native_structure_identity_lookup, module)?)?;
+    module.add_function(wrap_pyfunction!(
+        native_attach_structure_identities,
+        module
+    )?)?;
+    module.add_function(wrap_pyfunction!(native_sanitize_pubchem_smiles, module)?)?;
+    module.add_function(wrap_pyfunction!(native_smiles_formula_counts, module)?)?;
+    module.add_function(wrap_pyfunction!(native_exact_mass, module)?)?;
+    module.add_function(wrap_pyfunction!(native_exact_mass_batch, module)?)?;
+    Ok(())
+}
+
+#[derive(Clone, Debug)]
+pub struct FragmentComponent {
+    pub bond_index: usize,
+    pub atom_indices: [usize; 2],
+    pub component_index: usize,
+    pub component_smiles: String,
+    pub companion_smiles: String,
+    pub formal_charge: i32,
+}
+
+#[derive(Clone, Debug)]
+pub struct ParentEnumeration {
+    pub eligible_bond_count: usize,
+    pub fragmentation_failure_bond_count: usize,
+    pub radical_rejected_bond_count: usize,
+    pub components: Vec<FragmentComponent>,
+}
+
+pub fn validate_parent_structure(smiles: &str) -> Result<Molecule, &'static str> {
+    if smiles.trim().is_empty() {
+        return Err("missing_smiles");
+    }
+    let molecule = Molecule::from_smiles(smiles).map_err(|_| "invalid_smiles")?;
+    let fragments = molecule.fragments().map_err(|_| "invalid_smiles")?;
+    if fragments.len() != 1 {
+        return Err("disconnected_parent");
+    }
+    if molecule.atoms().iter().any(|atom| {
+        ![1, 6, 7, 8, 9, 11, 15, 16, 17, 19, 35, 53].contains(&atom.atomic_number())
+            || atom.isotope().is_some()
+            || atom.radical_electrons() != 0
+    }) {
+        return Err("unsupported_structure");
+    }
+    Ok(molecule)
+}
+
+pub fn enumerate_parent_components(molecule: &Molecule) -> ParentEnumeration {
+    use cosmolkit::{AtomId, BondId, BondOrder, SubgraphSelection};
+    let mut result = ParentEnumeration {
+        eligible_bond_count: 0,
+        fragmentation_failure_bond_count: 0,
+        radical_rejected_bond_count: 0,
+        components: Vec::new(),
+    };
+    for (bond_index, bond) in molecule.bonds().iter().enumerate() {
+        let begin = bond.begin().index();
+        let end = bond.end().index();
+        if bond.order() != BondOrder::Single
+            || molecule.atoms()[begin].atomic_number() <= 1
+            || molecule.atoms()[end].atomic_number() <= 1
+        {
+            continue;
+        }
+        let mut reached = vec![false; molecule.num_atoms()];
+        let mut pending = vec![begin];
+        reached[begin] = true;
+        while let Some(atom) = pending.pop() {
+            for (other_index, other_bond) in molecule.bonds().iter().enumerate() {
+                if other_index == bond_index {
+                    continue;
+                }
+                let left = other_bond.begin().index();
+                let right = other_bond.end().index();
+                let neighbor = if left == atom {
+                    Some(right)
+                } else if right == atom {
+                    Some(left)
+                } else {
+                    None
+                };
+                if let Some(neighbor) = neighbor {
+                    if !reached[neighbor] {
+                        reached[neighbor] = true;
+                        pending.push(neighbor);
+                    }
+                }
+            }
+        }
+        if reached[end] {
+            continue;
+        }
+        result.eligible_bond_count += 1;
+        let atoms = (0..molecule.num_atoms()).map(AtomId::new).collect();
+        let bonds = (0..molecule.num_bonds())
+            .filter(|index| *index != bond_index)
+            .map(BondId::new)
+            .collect();
+        let fragments = molecule
+            .extract_subgraph(&SubgraphSelection::atoms_and_bonds(atoms, bonds))
+            .and_then(|cut| cap_explicit_endpoints(cut.molecule(), [begin, end]))
+            .and_then(|cut| cut.fragments());
+        let fragments = match fragments {
+            Ok(fragments) if fragments.len() == 2 => fragments,
+            _ => {
+                result.fragmentation_failure_bond_count += 1;
+                continue;
+            }
+        };
+        if fragments.iter().any(|fragment| {
+            fragment
+                .atoms()
+                .iter()
+                .any(|atom| atom.radical_electrons() != 0)
+        }) {
+            result.radical_rejected_bond_count += 1;
+            continue;
+        }
+        let smiles: Result<Vec<String>, _> = fragments
+            .iter()
+            .map(|fragment| {
+                fragment
+                    .to_smiles()
+                    .map_err(|error| error.to_string())
+                    .and_then(|value| {
+                        String::from_utf8(value.into_bytes()).map_err(|error| error.to_string())
+                    })
+            })
+            .collect();
+        let smiles = match smiles {
+            Ok(smiles) => smiles,
+            Err(_) => {
+                result.fragmentation_failure_bond_count += 1;
+                continue;
+            }
+        };
+        for component_index in 0..2 {
+            let mut atom_indices = [begin, end];
+            atom_indices.sort();
+            result.components.push(FragmentComponent {
+                bond_index,
+                atom_indices,
+                component_index,
+                component_smiles: smiles[component_index].clone(),
+                companion_smiles: smiles[1 - component_index].clone(),
+                formal_charge: fragments[component_index]
+                    .atoms()
+                    .iter()
+                    .map(|atom| i32::from(atom.formal_charge()))
+                    .sum(),
+            });
+        }
+    }
+    result
+}
+
+#[pyfunction]
+fn native_smiles_to_properties(
+    inputs: Vec<Option<String>>,
+) -> Vec<(String, Option<ChemistryTuple>)> {
+    smiles_to_properties(&inputs)
+        .into_iter()
+        .map(|outcome| match outcome {
+            ChemistryOutcome::Missing => ("missing".to_owned(), None),
+            ChemistryOutcome::Failure(_) => ("failure".to_owned(), None),
+            ChemistryOutcome::UnsupportedElements(properties) => {
+                ("unsupported".to_owned(), Some(properties_tuple(properties)))
+            }
+            ChemistryOutcome::Success(properties) => {
+                ("success".to_owned(), Some(properties_tuple(properties)))
+            }
+        })
+        .collect()
+}
+
+type ChemistryTuple = (
+    String,
+    Option<String>,
+    Option<String>,
+    Vec<i64>,
+    Option<f64>,
+);
+fn properties_tuple(properties: ChemistryProperties) -> ChemistryTuple {
+    (
+        properties.canonical_smiles,
+        properties.inchi,
+        properties.inchikey,
+        properties.formula_counts.to_vec(),
+        properties.exact_mass,
+    )
+}
+
+#[pyfunction]
+fn native_inchi_to_smiles(inputs: Vec<Option<String>>) -> Vec<Option<String>> {
+    inchi_to_smiles(&inputs)
+}
+
+#[pyfunction]
+fn native_msready(
+    inputs: Vec<Option<String>>,
+) -> Vec<(
+    String,
+    Option<ChemistryTuple>,
+    Option<String>,
+    Option<String>,
+)> {
+    msready(&inputs)
+        .into_iter()
+        .map(|outcome| match outcome {
+            MsReadyOutcome::Missing => ("missing".to_owned(), None, None, None),
+            MsReadyOutcome::Failure(error) => ("failure".to_owned(), None, None, Some(error)),
+            MsReadyOutcome::NoEligible => ("no_eligible".to_owned(), None, None, None),
+            MsReadyOutcome::Singleton(properties) => (
+                "singleton".to_owned(),
+                Some(properties_tuple(properties)),
+                None,
+                None,
+            ),
+            MsReadyOutcome::Multiple {
+                submitted_smiles,
+                debug_payload,
+            } => (
+                "multiple".to_owned(),
+                None,
+                Some(submitted_smiles),
+                Some(debug_payload),
+            ),
+        })
+        .collect()
+}
+
+#[pyclass(name = "MsReadyAudit")]
+pub(crate) struct PyMsReadyAudit {
+    pub(crate) audit: MsReadyAudit,
+}
+
+#[pymethods]
+impl PyMsReadyAudit {
+    #[new]
+    #[pyo3(signature = (output=None))]
+    fn new(output: Option<String>) -> PyResult<Self> {
+        Ok(Self {
+            audit: MsReadyAudit::new(output.as_deref().map(Path::new))?,
+        })
+    }
+
+    #[pyo3(signature = (relation, row_id, original_smiles, submitted_smiles, debug_payload))]
+    fn record(
+        &mut self,
+        relation: &str,
+        row_id: &str,
+        original_smiles: Option<&str>,
+        submitted_smiles: &str,
+        debug_payload: &str,
+    ) -> PyResult<()> {
+        Ok(self.audit.record(
+            relation,
+            row_id,
+            original_smiles,
+            submitted_smiles,
+            debug_payload,
+        )?)
+    }
+
+    fn finish(&mut self) -> PyResult<Option<(usize, String)>> {
+        Ok(self
+            .audit
+            .finish()?
+            .map(|(count, path)| (count, path.to_string_lossy().into_owned())))
+    }
+}
+
+type FragmentTuple = (usize, Vec<usize>, usize, String, String, i32);
+type ParentTuple = (
+    Option<String>,
+    Option<String>,
+    Option<Vec<i64>>,
+    usize,
+    usize,
+    usize,
+    Vec<FragmentTuple>,
+);
+
+#[pyfunction]
+fn native_enumerate_parents(inputs: Vec<Option<String>>) -> Vec<ParentTuple> {
+    inputs
+        .par_iter()
+        .map(|input| {
+            let Some(smiles) = input.as_deref() else {
+                return (
+                    Some("missing_smiles".to_owned()),
+                    None,
+                    None,
+                    0,
+                    0,
+                    0,
+                    Vec::new(),
+                );
+            };
+            let molecule = match validate_parent_structure(smiles) {
+                Ok(molecule) => molecule,
+                Err(reason) => return (Some(reason.to_owned()), None, None, 0, 0, 0, Vec::new()),
+            };
+            let properties = match molecule_properties(&molecule) {
+                Ok(properties) => properties,
+                Err(error) => return (Some(error), None, None, 0, 0, 0, Vec::new()),
+            };
+            let enumeration = enumerate_parent_components(&molecule);
+            let components = enumeration
+                .components
+                .into_iter()
+                .map(|component| {
+                    (
+                        component.bond_index,
+                        component.atom_indices.to_vec(),
+                        component.component_index,
+                        component.component_smiles,
+                        component.companion_smiles,
+                        component.formal_charge,
+                    )
+                })
+                .collect();
+            (
+                None,
+                Some(properties.canonical_smiles),
+                Some(properties.formula_counts.to_vec()),
+                enumeration.eligible_bond_count,
+                enumeration.fragmentation_failure_bond_count,
+                enumeration.radical_rejected_bond_count,
+                components,
+            )
+        })
+        .collect()
+}
+
+#[pyfunction]
+fn native_cosmolkit_version() -> &'static str {
+    cosmolkit::version()
+}
+
+fn structure_identity_lookup(
+    series: polars::prelude::Series,
+) -> polars::prelude::PolarsResult<polars::prelude::DataFrame> {
+    use polars::prelude::*;
+    use std::collections::HashSet;
+    let mut seen = HashSet::new();
+    let values: Vec<Option<String>> = series
+        .str()?
+        .iter()
+        .flatten()
+        .filter(|value| !value.trim().is_empty() && seen.insert((*value).to_owned()))
+        .map(|value| Some(value.to_owned()))
+        .collect();
+    let outcomes = msready(&values);
+    let mut source = Vec::with_capacity(values.len());
+    let mut ready = Vec::with_capacity(values.len());
+    let mut keys = Vec::with_capacity(values.len());
+    let mut bases = Vec::with_capacity(values.len());
+    let mut statuses = Vec::with_capacity(values.len());
+    let mut payloads = Vec::with_capacity(values.len());
+    for (value, outcome) in values.into_iter().zip(outcomes) {
+        source.push(value);
+        let (smiles, key, status, payload) = match outcome {
+            MsReadyOutcome::Singleton(properties) => {
+                let key = properties.inchikey.filter(|key| {
+                    let parts: Vec<&str> = key.split('-').collect();
+                    parts.len() == 3
+                        && parts[0].len() == 14
+                        && parts[1].len() == 10
+                        && parts[2].len() == 1
+                        && parts
+                            .iter()
+                            .all(|part| part.bytes().all(|byte| byte.is_ascii_uppercase()))
+                });
+                let status = if key.is_some() {
+                    "success"
+                } else {
+                    "inchikey_failed"
+                };
+                (Some(properties.canonical_smiles), key, status, None)
+            }
+            MsReadyOutcome::NoEligible => (Some("<INORGANIC>".to_owned()), None, "inorganic", None),
+            MsReadyOutcome::Multiple { debug_payload, .. } => {
+                (None, None, "multiple", Some(debug_payload))
+            }
+            MsReadyOutcome::Missing | MsReadyOutcome::Failure(_) => {
+                (None, None, "msready_failed", None)
+            }
+        };
+        bases.push(key.as_deref().map(|key| {
+            key.split('-')
+                .next()
+                .expect("InChIKey component")
+                .to_owned()
+        }));
+        ready.push(smiles);
+        keys.push(key);
+        statuses.push(status);
+        payloads.push(payload);
+    }
+    DataFrame::new(
+        series.len().min(source.len()),
+        vec![
+            Series::new("structure_smiles".into(), source).into(),
+            Series::new("structure_smiles_msready".into(), ready).into(),
+            Series::new("structure_inchikey".into(), keys).into(),
+            Series::new("structure_base_inchikey".into(), bases).into(),
+            Series::new("structure_standardization_status".into(), statuses).into(),
+            Series::new("_msready_payload".into(), payloads).into(),
+        ],
+    )
+}
+
+#[pyfunction]
+fn native_structure_identity_lookup(
+    series: pyo3_polars::PySeries,
+) -> PyResult<pyo3_polars::PyDataFrame> {
+    structure_identity_lookup(series.0)
+        .map(pyo3_polars::PyDataFrame)
+        .map_err(crate::python_errors::polars_error)
+}
+
+fn attach_structure_identities(
+    candidates: polars::prelude::DataFrame,
+    library: polars::prelude::DataFrame,
+    identity: polars::prelude::DataFrame,
+    audit: &mut MsReadyAudit,
+) -> polars::prelude::PolarsResult<(polars::prelude::DataFrame, polars::prelude::DataFrame)> {
+    use polars::prelude::*;
+    let rejected = identity
+        .clone()
+        .lazy()
+        .filter(col("structure_standardization_status").eq(lit("multiple")))
+        .select([col("structure_smiles"), col("_msready_payload")])
+        .collect()?;
+    let candidate_rejected = candidates
+        .clone()
+        .lazy()
+        .join(
+            rejected.clone().lazy(),
+            [col("recovered_smiles_raw")],
+            [col("structure_smiles")],
+            JoinArgs::new(JoinType::Inner),
+        )?
+        .collect()?;
+    let library_rejected = library
+        .clone()
+        .lazy()
+        .join(
+            rejected.lazy(),
+            [col("smiles")],
+            [col("structure_smiles")],
+            JoinArgs::new(JoinType::Inner),
+        )?
+        .collect()?;
+    for (relation, rows, id_column, submitted_column) in [
+        (
+            "candidate",
+            &candidate_rejected,
+            "source_row_id",
+            "recovered_smiles_raw",
+        ),
+        ("library", &library_rejected, "library_row_id", "smiles"),
+    ] {
+        for row in 0..rows.height() {
+            let id = rows.column(id_column)?.get(row)?.to_string();
+            let original = rows.column("smiles")?.str()?.get(row);
+            let submitted = rows
+                .column(submitted_column)?
+                .str()?
+                .get(row)
+                .ok_or_else(|| PolarsError::ComputeError("missing submitted SMILES".into()))?;
+            let payload = rows
+                .column("_msready_payload")?
+                .str()?
+                .get(row)
+                .ok_or_else(|| PolarsError::ComputeError("missing MSReady payload".into()))?;
+            audit
+                .record(relation, &id, original, submitted, payload)
+                .map_err(|error| PolarsError::ComputeError(error.to_string().into()))?;
+        }
+    }
+    let replace_columns: Vec<PlSmallStr> = [
+        "recovered_smiles_msready",
+        "recovered_inchikey",
+        "recovered_base_inchikey",
+        "standardization_status",
+    ]
+    .into_iter()
+    .filter(|name| candidates.column(name).is_ok())
+    .map(Into::into)
+    .collect();
+    let candidate_frame = candidates.lazy().join(
+        candidate_rejected.lazy().select([col("source_row_id")]),
+        [col("source_row_id")],
+        [col("source_row_id")],
+        JoinArgs { maintain_order: MaintainOrderJoin::Left, ..JoinArgs::new(JoinType::Anti) },
+    )?;
+    let library_frame = library.lazy().join(
+        library_rejected.lazy().select([col("library_row_id")]),
+        [col("library_row_id")],
+        [col("library_row_id")],
+        JoinArgs { maintain_order: MaintainOrderJoin::Left, ..JoinArgs::new(JoinType::Anti) },
+    )?;
+    let identities = identity
+        .lazy()
+        .filter(col("structure_standardization_status").neq(lit("multiple")));
+    let candidate_identity = identities.clone().select([
+        col("structure_smiles").alias("recovered_smiles_raw"),
+        col("structure_smiles_msready").alias("recovered_smiles_msready"),
+        col("structure_inchikey").alias("recovered_inchikey"),
+        col("structure_base_inchikey").alias("recovered_base_inchikey"),
+        col("structure_standardization_status").alias("standardization_status_identity"),
+    ]);
+    let candidate_output = candidate_frame
+        .drop(cols(replace_columns))
+        .left_join(
+            candidate_identity,
+            col("recovered_smiles_raw"),
+            col("recovered_smiles_raw"),
+        )
+        .with_columns([when(col("recovery_status").eq(lit("unique")))
+            .then(col("standardization_status_identity"))
+            .otherwise(lit("not_attempted"))
+            .alias("standardization_status")])
+        .drop(cols(["standardization_status_identity"]))
+        .collect()?;
+    let library_identity = identities.select([
+        col("structure_smiles").alias("smiles"),
+        col("structure_smiles_msready").alias("library_smiles_msready"),
+        col("structure_inchikey").alias("library_inchikey_recomputed"),
+        col("structure_base_inchikey").alias("library_base_inchikey_recomputed"),
+        col("structure_standardization_status").alias("library_standardization_status"),
+    ]);
+    let library_output = library_frame
+        .left_join(library_identity, col("smiles"), col("smiles"))
+        .with_columns([when(
+            col("smiles")
+                .is_null()
+                .or(col("smiles").str().strip_chars(lit(NULL)).eq(lit(""))),
+        )
+        .then(lit("missing_smiles"))
+        .otherwise(col("library_standardization_status"))
+        .alias("library_standardization_status")])
+        .collect()?;
+    Ok((candidate_output, library_output))
+}
+
+#[pyfunction]
+fn native_attach_structure_identities(
+    candidates: pyo3_polars::PyDataFrame,
+    library: pyo3_polars::PyDataFrame,
+    identity: pyo3_polars::PyDataFrame,
+    mut audit: PyRefMut<'_, PyMsReadyAudit>,
+) -> PyResult<(pyo3_polars::PyDataFrame, pyo3_polars::PyDataFrame)> {
+    attach_structure_identities(candidates.0, library.0, identity.0, &mut audit.audit)
+        .map(|(candidates, library)| {
+            (
+                pyo3_polars::PyDataFrame(candidates),
+                pyo3_polars::PyDataFrame(library),
+            )
+        })
+        .map_err(crate::python_errors::polars_error)
+}
+
+fn cap_explicit_endpoints(
+    molecule: &Molecule,
+    endpoints: [usize; 2],
+) -> Result<Molecule, cosmolkit::OperationError> {
+    use cosmolkit::{AtomId, AtomSpec};
+    let mut capped = molecule.clone();
+    for index in endpoints {
+        let atom = &capped.atoms()[index];
+        if !atom.no_implicit() {
+            continue;
+        }
+        let mut replacement = AtomSpec::new(atom.element())
+            .with_formal_charge(atom.formal_charge())
+            .with_explicit_hydrogens(
+                atom.explicit_hydrogens()
+                    .checked_add(1)
+                    .expect("explicit hydrogen count overflow during bond capping"),
+            )
+            .with_chiral_tag(atom.chiral_tag())
+            .with_aromatic(atom.is_aromatic())
+            .with_no_implicit(atom.no_implicit())
+            .with_hybridization(atom.hybridization());
+        if let Some(map) = atom.atom_map() {
+            replacement = replacement.with_atom_map(map);
+        }
+        capped = capped.with_atom_replaced(AtomId::new(index), &replacement, true)?;
+    }
+    Ok(capped)
+}
+
+#[pyfunction]
+fn native_sanitize_pubchem_smiles(
+    series: pyo3_polars::PySeries,
+) -> PyResult<pyo3_polars::PySeries> {
+    use polars::prelude::*;
+    let values = series.0.str().map_err(crate::python_errors::polars_error)?;
+    let inputs: Vec<&str> = values
+        .iter()
+        .map(|value| {
+            value.ok_or_else(|| pyo3::exceptions::PyTypeError::new_err("SMILES must be strings"))
+        })
+        .collect::<PyResult<_>>()?;
+    let params = cosmolkit::SmilesWriteParams {
+        isomeric_smiles: false,
+        ..Default::default()
+    };
+    let results: Vec<String> = inputs
+        .par_iter()
+        .map(|input| {
+            Molecule::from_smiles(input)
+                .ok()
+                .and_then(|molecule| molecule.to_smiles_with_params(&params).ok())
+                .and_then(|text| String::from_utf8(text.into_bytes()).ok())
+                .unwrap_or_default()
+        })
+        .collect();
+    Ok(pyo3_polars::PySeries(Series::new(
+        series.0.name().clone(),
+        results,
+    )))
+}
+
+#[pyfunction]
+fn native_smiles_formula_counts(series: pyo3_polars::PySeries) -> PyResult<pyo3_polars::PySeries> {
+    use polars::prelude::*;
+    let values = series.0.str().map_err(crate::python_errors::polars_error)?;
+    let inputs: Vec<Option<&str>> = values.iter().collect();
+    let counts: Result<Vec<[i64; 12]>, String> = inputs
+        .par_iter()
+        .map(|value| {
+            let Some(value) = value else {
+                return Ok([0; 12]);
+            };
+            let molecule = match Molecule::from_smiles(value) {
+                Ok(molecule) => molecule,
+                Err(_) => return Ok([0; 12]),
+            };
+            let formula = molecule
+                .molecular_formula()
+                .map_err(|error| error.to_string())?;
+            formula_counts(&formula)
+        })
+        .collect();
+    let rows: Vec<Option<Series>> = counts
+        .map_err(pyo3::exceptions::PyValueError::new_err)?
+        .into_iter()
+        .map(|counts| Some(Series::new(PlSmallStr::EMPTY, counts.as_slice())))
+        .collect();
+    let output = Series::new(series.0.name().clone(), rows)
+        .cast(&DataType::Array(Box::new(DataType::Int64), 12))
+        .map_err(crate::python_errors::polars_error)?;
+    Ok(pyo3_polars::PySeries(output))
+}
+
+fn exact_mass_from_smiles(smiles: Option<&str>) -> Option<f64> {
+    let Some(smiles) = smiles else {
+        return Some(-1.0);
+    };
+    if smiles.is_empty() {
+        return Some(0.0);
+    }
+    Molecule::from_smiles(smiles)
+        .ok()?
+        .exact_molecular_weight()
+        .ok()
+}
+
+#[pyfunction]
+fn native_exact_mass(smiles: Option<&str>) -> Option<f64> {
+    exact_mass_from_smiles(smiles)
+}
+
+#[pyfunction]
+fn native_exact_mass_batch(smiles: Vec<Option<String>>) -> Vec<Option<f64>> {
+    smiles
+        .par_iter()
+        .map(|value| exact_mass_from_smiles(value.as_deref()))
+        .collect()
+}

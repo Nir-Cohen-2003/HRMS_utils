@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import re
 import polars as pl
 import hrms_utils.hrms_core  # noqa: F401 - registers the Polars expression namespace
-from parallel_rdkit import msready_smiles_parallel, smiles_to_inchikey_parallel
+from hrms_utils._internal import MsReadyAudit, native_structure_identity_lookup, native_attach_structure_identities
 
 
 @dataclass(frozen=True)
@@ -26,65 +26,22 @@ def _empty_identity() -> pl.DataFrame:
 
 
 def build_structure_identity_lookup(smiles: pl.Series) -> pl.DataFrame:
-    values = smiles.filter(smiles.is_not_null() & (smiles.str.strip_chars() != "")).unique().to_list()
-    if not values:
-        return _empty_identity()
-    msready = msready_smiles_parallel(values, silent=True)
-    if len(msready) != len(values):
-        raise RuntimeError("parallel_rdkit returned the wrong number of MS-ready structures")
-    statuses: list[str] = []
-    keys: list[str | None] = []
-    base_keys: list[str | None] = []
-    for value in msready:
-        if not value:
-            statuses.append("msready_failed")
-            keys.append(None)
-            base_keys.append(None)
-        elif value == "<INORGANIC>":
-            statuses.append("inorganic")
-            keys.append(None)
-            base_keys.append(None)
-        else:
-            statuses.append("pending")
-            keys.append(None)
-            base_keys.append(None)
-    successful_indices = [index for index, status in enumerate(statuses) if status == "pending"]
-    successful_values = [msready[index] for index in successful_indices]
-    unique_ready = list(dict.fromkeys(successful_values))
-    generated = smiles_to_inchikey_parallel(unique_ready)
-    if len(generated) != len(unique_ready):
-        raise RuntimeError("parallel_rdkit returned the wrong number of InChIKeys")
-    key_by_ready: dict[str, str | None] = {}
-    for value, key in zip(unique_ready, generated):
-        key_by_ready[value] = key if _KEY_PATTERN.fullmatch(key or "") else None
-    for index in successful_indices:
-        key = key_by_ready[msready[index]]
-        if key is None:
-            statuses[index] = "inchikey_failed"
-        else:
-            statuses[index] = "success"
-            keys[index] = key
-            base_keys[index] = key.split("-", 1)[0]
-    return pl.DataFrame({"structure_smiles": values, "structure_smiles_msready": msready, "structure_inchikey": keys, "structure_base_inchikey": base_keys, "structure_standardization_status": statuses})
+    return native_structure_identity_lookup(smiles)
 
 
-def attach_structure_identities(candidates: pl.DataFrame, library: pl.DataFrame | pl.LazyFrame, identity_lookup: pl.DataFrame) -> tuple[pl.DataFrame, pl.DataFrame]:
-    candidate_smiles = candidates.select(pl.col("recovered_smiles_raw").alias("structure_smiles")).filter(pl.col("structure_smiles").is_not_null()).unique()
-    candidate_identity = identity_lookup.filter(pl.col("structure_smiles").is_in(candidate_smiles.get_column("structure_smiles"))) if not candidate_smiles.is_empty() else _empty_identity()
-    candidate_identity = candidate_identity.rename({"structure_smiles": "recovered_smiles_raw", "structure_smiles_msready": "recovered_smiles_msready", "structure_inchikey": "recovered_inchikey", "structure_base_inchikey": "recovered_base_inchikey", "structure_standardization_status": "standardization_status_identity"})
-    replace_columns = [column for column in ["recovered_smiles_msready", "recovered_inchikey", "recovered_base_inchikey", "standardization_status"] if column in candidates.columns]
-    enriched = candidates.drop(replace_columns).join(candidate_identity, on="recovered_smiles_raw", how="left").rename({"standardization_status_identity": "standardization_status"})
-    enriched = enriched.with_columns(pl.when(pl.col("recovery_status") == "unique").then(pl.col("standardization_status")).otherwise(pl.lit("not_attempted")).alias("standardization_status"))
+def attach_structure_identities(candidates: pl.DataFrame, library: pl.DataFrame | pl.LazyFrame, identity_lookup: pl.DataFrame, audit: MsReadyAudit | None = None) -> tuple[pl.DataFrame, pl.DataFrame]:
+    import logging
+
+    owns_audit = audit is None
+    if audit is None:
+        audit = MsReadyAudit()
     library_frame = library.collect() if isinstance(library, pl.LazyFrame) else library
-    library_smiles = library_frame.get_column("smiles") if "smiles" in library_frame.columns else pl.Series("smiles", [], dtype=pl.String)
-    library_identity = identity_lookup.filter(pl.col("structure_smiles").is_in(library_smiles))
-    library_enriched = library_frame.join(library_identity.select(pl.col("structure_smiles").alias("smiles"), pl.col("structure_smiles_msready").alias("library_smiles_msready"), pl.col("structure_inchikey").alias("library_inchikey_recomputed"), pl.col("structure_base_inchikey").alias("library_base_inchikey_recomputed"), pl.col("structure_standardization_status").alias("library_standardization_status")), on="smiles", how="left")
-    return enriched, library_enriched.with_columns(
-        pl.when(pl.col("smiles").is_null() | (pl.col("smiles").str.strip_chars() == ""))
-        .then(pl.lit("missing_smiles"))
-        .otherwise(pl.col("library_standardization_status"))
-        .alias("library_standardization_status")
-    )
+    result = native_attach_structure_identities(candidates, library_frame, identity_lookup, audit)
+    if owns_audit:
+        finished = audit.finish()
+        if finished is not None:
+            logging.getLogger(__name__).warning("Discarded %s rows with multiple MSReady products; report: %s", *finished)
+    return result
 
 
 def spectrum_status_expression(configuration: SimilarityConfiguration, input_has_mslevel: bool) -> pl.Expr:
