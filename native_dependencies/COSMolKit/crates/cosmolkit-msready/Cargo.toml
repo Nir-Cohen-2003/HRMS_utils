@@ -1,0 +1,25 @@
+[package]
+name = "cosmolkit-msready"
+description = "Detached Native MSReady profile for COSMolKit"
+repository.workspace = true
+homepage.workspace = true
+license.workspace = true
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+cosmolkit-macros = { version = "0.6.4", path = "../cosmolkit-macros" }
+cosmolkit-core = { version = "0.6.4", path = "../cosmolkit-core" }
+cosmolkit-descriptors = { version = "0.6.4", path = "../cosmolkit-descriptors" }
+cosmolkit-inchi = { version = "0.6.4", path = "../cosmolkit-inchi" }
+cosmolkit-model = { version = "0.6.4", path = "../cosmolkit-model", features = ["runtime-invariants", "op-contracts"] }
+cosmolkit-search = { version = "0.6.4", path = "../cosmolkit-search" }
+cosmolkit-smiles = { version = "0.6.4", path = "../cosmolkit-smiles" }
+cosmolkit-types = { version = "0.6.4", path = "../cosmolkit-types" }
+thiserror = "2.0.18"
+serde_json = "1.0"
+
+[dev-dependencies]
+
+[lints]
+workspace = true

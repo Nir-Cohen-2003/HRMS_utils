@@ -1,0 +1,31 @@
+[package]
+name = "cosmolkit-core"
+description = "Detached source-backed chemistry algorithms for COSMolKit"
+keywords = ["cheminformatics", "molecule", "chemistry"]
+categories = ["science", "data-structures"]
+repository.workspace = true
+homepage.workspace = true
+license.workspace = true
+version.workspace = true
+edition.workspace = true
+readme = "../cosmolkit/README.md"
+documentation = "https://docs.rs/cosmolkit"
+
+[lib]
+name = "cosmolkit_core"
+path = "src/lib.rs"
+
+[dependencies]
+cosmolkit-macros = { path = "../cosmolkit-macros", version = "0.6.4" }
+libc = "0.2"
+cosmolkit-model = { version = "0.6.4", path = "../cosmolkit-model" }
+cosmolkit-ringdecomposer = { version = "0.6.4", path = "../cosmolkit-ringdecomposer" }
+cosmolkit-types = { version = "0.6.4", path = "../cosmolkit-types" }
+thiserror = "2.0.18"
+
+[dev-dependencies]
+# Fixed fixtures may explicitly audit their detached outputs. Production
+# algorithms have no check features and cannot depend on these methods.
+cosmolkit-model = { version = "0.6.4", path = "../cosmolkit-model", features = ["runtime-invariants", "op-contracts"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }

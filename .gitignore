@@ -53,3 +53,8 @@ experiments/spectral_information/msdial_output/
 src/.cargo/config.toml
 MSDIAL/
 analysis/
+
+# Preserve all tracked inputs in the COSMolKit release snapshot.
+!native_dependencies/
+!native_dependencies/COSMolKit/
+!native_dependencies/COSMolKit/**

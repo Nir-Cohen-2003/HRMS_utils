@@ -1,0 +1,13 @@
+The COSMolKit source snapshot used in this distribution is available at:
+https://github.com/Nir-Cohen-2003/HRMS_utils/tree/main/native_dependencies/COSMolKit
+Its original revision and workspace adjustment are recorded in that directory's SOURCE file.
+
+RingDecomposerLib notice: COSMolKit revision c804f99048d8577f08a2d2e8bf2d617450702c97, testdata/ringdecomposer/corpus/v1.1.3_rdkit/LICENSE; upstream https://github.com/rareylab/RingDecomposerLib/blob/v1.1.3_rdkit/LICENSE
+InChI notice: copied from crates/cosmolkit-inchi/src/source/base/ikey_base26.rs; upstream https://github.com/IUPAC-InChI/InChI/blob/v1.07.5/LICENSE
+musl notice: copied from crates/cosmolkit-io/THIRD_PARTY_NOTICES.md.
+The GNU C Library notice in crates/cosmolkit-core/src/property_numeric.rs identifies LGPL-2.1-or-later; the LGPL-2.1 text is included here.
+Eigen/MPL-covered source is available in the COSMolKit snapshot, including crates/cosmolkit-descriptors/src/bcut2d/eigen.rs; the COSMolKit license contains its attribution.
+
+Exact vendored source files (the snapshot revision is c804f99048d8577f08a2d2e8bf2d617450702c97):
+https://github.com/Nir-Cohen-2003/HRMS_utils/blob/main/native_dependencies/COSMolKit/crates/cosmolkit-core/src/property_numeric.rs
+https://github.com/Nir-Cohen-2003/HRMS_utils/blob/main/native_dependencies/COSMolKit/crates/cosmolkit-descriptors/src/bcut2d/eigen.rs

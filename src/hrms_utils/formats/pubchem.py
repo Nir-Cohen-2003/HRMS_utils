@@ -4,17 +4,15 @@ from time import time
 from typing import BinaryIO, Optional, cast
 
 import numpy as np
+import numpy.typing as npt
 import polars as pl
 import requests
-from rdkit import Chem
-from rdkit.Chem.Descriptors import ExactMolWt  # type: ignore[unresolved-import]
-
-from parallel_rdkit import sanitize_smiles_parallel
+from hrms_utils._internal import native_exact_mass, native_exact_mass_batch, native_sanitize_pubchem_smiles
 
 
 def _sanitize_smiles_polars(smiles: pl.Series) -> pl.Series:
-    """Polars batch wrapper around parallel_rdkit.sanitize_smiles_parallel."""
-    return pl.Series(sanitize_smiles_parallel(smiles), dtype=pl.String)
+    """Polars batch wrapper for COSMolKit canonicalization."""
+    return native_sanitize_pubchem_smiles(smiles)
 
 
 def reduce_pubchem_data(
@@ -269,16 +267,17 @@ def process_pubchem_data(
     print(f"Total time: {time() - start_time:.2f} seconds")
 
 
-def get_mass_from_smiles(smiles: str):
-    if smiles is None:
-        return -1.0
-    mol = Chem.MolFromSmiles(smiles)
-    if mol is None:
-        return None
-    return ExactMolWt(mol)
+def get_mass_from_smiles(smiles: str | None) -> float | None:
+    return native_exact_mass(smiles)
 
 
-get_mass_from_smiles_batch = np.vectorize(get_mass_from_smiles)
+def get_mass_from_smiles_batch(smiles: npt.ArrayLike) -> npt.NDArray[np.float64] | npt.NDArray[np.object_]:
+    values = np.asarray(smiles, dtype=object)
+    if values.size == 0:
+        raise ValueError("cannot call `vectorize` on size 0 inputs unless `otypes` is set")
+    masses = native_exact_mass_batch(values.reshape(-1).tolist())
+    dtype = object if masses[0] is None else np.float64
+    return np.asarray(masses, dtype=dtype).reshape(values.shape)
 
 
 def get_pubchem_isomers_by_mass(

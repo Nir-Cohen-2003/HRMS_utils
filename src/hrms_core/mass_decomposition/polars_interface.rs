@@ -30,7 +30,7 @@ fn decode_polarities(inputs: &[Series], len: usize) -> PolarsResult<Vec<IonPolar
         return Err(PolarsError::ComputeError("polarity length must be one or match the input length".into()));
     }
     let mut decoded = Vec::with_capacity(values.len());
-    for value in values {
+    for value in values.iter() {
         decoded.push(match value {
             Some("positive") => IonPolarity::Positive,
             Some("negative") => IonPolarity::Negative,
@@ -495,19 +495,14 @@ fn spectrum_decomposition_normalized(
         .map(|(f, fs, nm, i, e)| (f, fs, nm, i, e))
         .multiunzip();
 
-    let out = StructChunked::from_series(
-        "spectrum_decomposition_normalized".into(),
-        len,
-        [
-            &Series::new("formulas".into(), formulas_series_vec),
-            &Series::new("formulas_str".into(), formulas_str_series_vec),
-            &Series::new("normalized_masses".into(), normalized_masses_series_vec),
-            &Series::new("intensities".into(), intensities_series_vec),
-            &Series::new("errors_ppm".into(), errors_series_vec),
-        ]
-        .iter()
-        .copied(),
-    )?;
+    let fields = [
+        Series::new("formulas".into(), formulas_series_vec).cast(&DataType::List(Box::new(DataType::Array(Box::new(DataType::Int32), NUM_ELEMENTS))))?,
+        Series::new("formulas_str".into(), formulas_str_series_vec).cast(&DataType::List(Box::new(DataType::String)))?,
+        Series::new("normalized_masses".into(), normalized_masses_series_vec).cast(&DataType::List(Box::new(DataType::Float64)))?,
+        Series::new("intensities".into(), intensities_series_vec).cast(&DataType::List(Box::new(DataType::Float64)))?,
+        Series::new("errors_ppm".into(), errors_series_vec).cast(&DataType::List(Box::new(DataType::Float64)))?,
+    ];
+    let out = StructChunked::from_series("spectrum_decomposition_normalized".into(), len, fields.iter())?;
 
     Ok(out.into_series())
 }
@@ -592,9 +587,9 @@ fn deduce_isotopic_pattern(
     }
 
     // Collect into Vecs for parallel iteration
-    let precursor_vec: Vec<Option<f64>> = precursor_mzs.into_iter().collect();
-    let ms1_mzs_vec: Vec<Option<Series>> = ms1_mzs_ca.into_iter().collect();
-    let ms1_intensities_vec: Vec<Option<Series>> = ms1_intensities_ca.into_iter().collect();
+    let precursor_vec: Vec<Option<f64>> = precursor_mzs.iter().collect();
+    let ms1_mzs_vec: Vec<Option<Series>> = ms1_mzs_ca.series_iter().collect();
+    let ms1_intensities_vec: Vec<Option<Series>> = ms1_intensities_ca.series_iter().collect();
 
     // Parallel processing
     let results: Vec<Option<[i32; NUM_ELEMENTS * 2]>> = precursor_vec

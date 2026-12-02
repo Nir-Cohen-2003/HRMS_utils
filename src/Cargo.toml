@@ -1,18 +1,22 @@
 [package]
 name = "hrms_utils"
-version = "0.10.2"
+version = "0.11.0"
 edition = "2024"
-rust-version = "1.90"
+rust-version = "1.100"
 [lib]
 name = "hrms_core"
 crate-type = ["rlib","cdylib"]
 path = "hrms_core/lib.rs"
 [dependencies]
-polars = { version = "0.52.0", features = ["dtype-struct","dtype-array", "dtype-full"] }
-pyo3 = { version = "0.26.0", features = ["extension-module", "abi3-py312"] }
-pyo3-polars = { version = "0.25.0", features = ["derive", "dtype-struct","dtype-full", "dtype-array"] }
-polars-arrow = { version = "0.52.0", default-features = false }
-pyo3-ffi = "0.26.0"
+polars = { git = "https://github.com/pola-rs/polars.git", rev = "08b2814ce6386c0efe0fea512912353f42a8b7b6", features = ["lazy", "streaming", "parquet", "strings", "regex", "dtype-struct", "dtype-array", "dtype-full", "list_eval", "range", "cross_join", "is_between", "semi_anti_join", "object", "timezones", "abs", "string_to_integer", "pivot", "round_series", "is_close", "list_arithmetic", "diagonal_concat", "iejoin"] }
+pyo3 = { version = "0.30.0", features = ["extension-module", "abi3-py312"] }
+pyo3-polars = { git = "https://github.com/pola-rs/polars.git", rev = "08b2814ce6386c0efe0fea512912353f42a8b7b6", features = ["lazy", "derive", "dtype-struct","dtype-full", "dtype-array"] }
+polars-arrow = { git = "https://github.com/pola-rs/polars.git", rev = "08b2814ce6386c0efe0fea512912353f42a8b7b6", default-features = false }
+polars-lazy = { git = "https://github.com/pola-rs/polars.git", rev = "08b2814ce6386c0efe0fea512912353f42a8b7b6", features = ["ffi_plugin"] }
+polars-plan = { git = "https://github.com/pola-rs/polars.git", rev = "08b2814ce6386c0efe0fea512912353f42a8b7b6", features = ["ffi_plugin"] }
+pyo3-ffi = "0.30.0"
+cosmolkit = { path = "../native_dependencies/COSMolKit/crates/cosmolkit", default-features = false, features = ["inchi", "cap-msready", "fragmentation", "descriptors", "cap-transforms"] }
+regex = "1"
 rayon = "*"
 serde = { version = "1", features = ["derive"] }
 num-traits = "*"
@@ -20,3 +24,6 @@ num-integer = "*"
 itertools = "*"
 mass-decomposition = { version = "0.1.0", features = ["serde"] }
 mzdata = { version = "0.63.*" }
+
+[patch.crates-io]
+hashbrown = { git = "https://github.com/pola-rs/hashbrown", rev = "d76a6f81abd8f388676aff15068236a8d21c7e1a" }

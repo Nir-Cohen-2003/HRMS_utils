@@ -1,0 +1,5 @@
+Repository: https://github.com/Nir-Cohen-2003/COSMolKit
+Commit: c804f99048d8577f08a2d2e8bf2d617450702c97
+Included: Cargo.toml, LICENSE, and all tracked files under crates/
+Adjustment: removed absent parity-tests and python workspace members from Cargo.toml.
+Additional notice: third_party_licenses/RingDecomposerLib.LICENSE is copied from testdata/ringdecomposer/corpus/v1.1.3_rdkit/LICENSE at the same revision.

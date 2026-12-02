@@ -191,7 +191,7 @@ fn read_single_mzml(path: &Path) -> Result<DataFrame, Box<dyn std::error::Error 
     let s_inj_time = Series::new("injection_time".into(), injection_times);
     let s_filter = Series::new("filter_string".into(), filter_strings);
 
-    let df = DataFrame::new(vec![
+    let df = DataFrame::new(s_id.len(), vec![
         s_id.into(),
         s_scan_time.into(),
         s_ms_level.into(),

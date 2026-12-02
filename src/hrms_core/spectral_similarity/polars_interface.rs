@@ -7,13 +7,13 @@ use rayon::prelude::*;
 #[derive(serde::Deserialize, Debug, Default)]
 #[serde(default)]
 pub struct SimilarityKwargs {
-    ms2_tolerance_in_ppm: Option<f64>,
-    clean_spectra_first: Option<bool>,
-    noise_threshold: Option<f64>,
-    ignore_precursor: Option<bool>,
-    intensity_power: Option<f64>,
-    mass_power: Option<f64>,
-    permissive: Option<bool>,
+    pub(crate) ms2_tolerance_in_ppm: Option<f64>,
+    pub(crate) clean_spectra_first: Option<bool>,
+    pub(crate) noise_threshold: Option<f64>,
+    pub(crate) ignore_precursor: Option<bool>,
+    pub(crate) intensity_power: Option<f64>,
+    pub(crate) mass_power: Option<f64>,
+    pub(crate) permissive: Option<bool>,
 }
 
 #[polars_expr(output_type=Float64)]
@@ -51,22 +51,22 @@ pub fn calculate_similarity_struct(
     let precursor_mz2_ca = precursor_mz2_series.f64()?;
 
     let len = mz1_list.len();
-    let mz1_vec: Vec<Option<Series>> = mz1_list.into_iter().collect();
-    let int1_vec: Vec<Option<Series>> = int1_list.into_iter().collect();
-    let mz2_vec: Vec<Option<Series>> = mz2_list.into_iter().collect();
-    let int2_vec: Vec<Option<Series>> = int2_list.into_iter().collect();
+    let mz1_vec: Vec<Option<Series>> = mz1_list.series_iter().collect();
+    let int1_vec: Vec<Option<Series>> = int1_list.series_iter().collect();
+    let mz2_vec: Vec<Option<Series>> = mz2_list.series_iter().collect();
+    let int2_vec: Vec<Option<Series>> = int2_list.series_iter().collect();
     let weights1_vec: Vec<Option<Series>> = if let Some(w) = weights1_list {
-        w.into_iter().collect()
+        w.series_iter().collect()
     } else {
         vec![None; len]
     };
     let weights2_vec: Vec<Option<Series>> = if let Some(w) = weights2_list {
-        w.into_iter().collect()
+        w.series_iter().collect()
     } else {
         vec![None; len]
     };
-    let precursor_mz1_vec: Vec<Option<f64>> = precursor_mz1_ca.into_iter().collect();
-    let precursor_mz2_vec: Vec<Option<f64>> = precursor_mz2_ca.into_iter().collect();
+    let precursor_mz1_vec: Vec<Option<f64>> = precursor_mz1_ca.iter().collect();
+    let precursor_mz2_vec: Vec<Option<f64>> = precursor_mz2_ca.iter().collect();
 
     let ms2_tolerance_in_ppm = kwargs.ms2_tolerance_in_ppm.unwrap_or(5.0);
     let clean_spectra_first = kwargs.clean_spectra_first.unwrap_or(true);
@@ -127,6 +127,10 @@ pub fn cosine_similarity_struct(
     inputs: &[Series],
     kwargs: SimilarityKwargs,
 ) -> PolarsResult<Series> {
+    cosine_similarity_kernel(inputs, kwargs)
+}
+
+pub(crate) fn cosine_similarity_kernel(inputs: &[Series], kwargs: SimilarityKwargs) -> PolarsResult<Series> {
     let struct_series = &inputs[0];
     let ca: &StructChunked = struct_series.struct_()?;
 
@@ -157,22 +161,22 @@ pub fn cosine_similarity_struct(
     let precursor_mz2_ca = precursor_mz2_series.f64()?;
 
     let len = mz1_list.len();
-    let mz1_vec: Vec<Option<Series>> = mz1_list.into_iter().collect();
-    let int1_vec: Vec<Option<Series>> = int1_list.into_iter().collect();
-    let mz2_vec: Vec<Option<Series>> = mz2_list.into_iter().collect();
-    let int2_vec: Vec<Option<Series>> = int2_list.into_iter().collect();
+    let mz1_vec: Vec<Option<Series>> = mz1_list.series_iter().collect();
+    let int1_vec: Vec<Option<Series>> = int1_list.series_iter().collect();
+    let mz2_vec: Vec<Option<Series>> = mz2_list.series_iter().collect();
+    let int2_vec: Vec<Option<Series>> = int2_list.series_iter().collect();
     let weights1_vec: Vec<Option<Series>> = if let Some(w) = weights1_list {
-        w.into_iter().collect()
+        w.series_iter().collect()
     } else {
         vec![None; len]
     };
     let weights2_vec: Vec<Option<Series>> = if let Some(w) = weights2_list {
-        w.into_iter().collect()
+        w.series_iter().collect()
     } else {
         vec![None; len]
     };
-    let precursor_mz1_vec: Vec<Option<f64>> = precursor_mz1_ca.into_iter().collect();
-    let precursor_mz2_vec: Vec<Option<f64>> = precursor_mz2_ca.into_iter().collect();
+    let precursor_mz1_vec: Vec<Option<f64>> = precursor_mz1_ca.iter().collect();
+    let precursor_mz2_vec: Vec<Option<f64>> = precursor_mz2_ca.iter().collect();
 
     let ms2_tolerance_in_ppm = kwargs.ms2_tolerance_in_ppm.unwrap();
     let clean_spectra_first = kwargs.clean_spectra_first.unwrap();
@@ -237,6 +241,10 @@ pub fn explained_intensity_struct(
     inputs: &[Series],
     kwargs: SimilarityKwargs,
 ) -> PolarsResult<Series> {
+    explained_intensity_kernel(inputs, kwargs)
+}
+
+pub(crate) fn explained_intensity_kernel(inputs: &[Series], kwargs: SimilarityKwargs) -> PolarsResult<Series> {
     let struct_series = &inputs[0];
     let ca: &StructChunked = struct_series.struct_()?;
 
@@ -267,22 +275,22 @@ pub fn explained_intensity_struct(
     let precursor_mz2_ca = precursor_mz2_series.f64()?;
 
     let len = mz1_list.len();
-    let mz1_vec: Vec<Option<Series>> = mz1_list.into_iter().collect();
-    let int1_vec: Vec<Option<Series>> = int1_list.into_iter().collect();
-    let mz2_vec: Vec<Option<Series>> = mz2_list.into_iter().collect();
-    let int2_vec: Vec<Option<Series>> = int2_list.into_iter().collect();
+    let mz1_vec: Vec<Option<Series>> = mz1_list.series_iter().collect();
+    let int1_vec: Vec<Option<Series>> = int1_list.series_iter().collect();
+    let mz2_vec: Vec<Option<Series>> = mz2_list.series_iter().collect();
+    let int2_vec: Vec<Option<Series>> = int2_list.series_iter().collect();
     let weights1_vec: Vec<Option<Series>> = if let Some(w) = weights1_list {
-        w.into_iter().collect()
+        w.series_iter().collect()
     } else {
         vec![None; len]
     };
     let weights2_vec: Vec<Option<Series>> = if let Some(w) = weights2_list {
-        w.into_iter().collect()
+        w.series_iter().collect()
     } else {
         vec![None; len]
     };
-    let precursor_mz1_vec: Vec<Option<f64>> = precursor_mz1_ca.into_iter().collect();
-    let precursor_mz2_vec: Vec<Option<f64>> = precursor_mz2_ca.into_iter().collect();
+    let precursor_mz1_vec: Vec<Option<f64>> = precursor_mz1_ca.iter().collect();
+    let precursor_mz2_vec: Vec<Option<f64>> = precursor_mz2_ca.iter().collect();
 
     let ms2_tolerance_in_ppm = kwargs.ms2_tolerance_in_ppm.unwrap();
     let clean_spectra_first = kwargs.clean_spectra_first.unwrap();

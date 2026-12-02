@@ -6,6 +6,7 @@ import inspect
 import json
 import subprocess
 import sys
+import sysconfig
 from dataclasses import asdict, replace
 from pathlib import Path
 from types import MappingProxyType
@@ -731,7 +732,7 @@ print(hrms_utils.__file__)
         "hrms-isotope-calibrate",
     ):
         subprocess.run(
-            [str(Path(sys.executable).with_name(command)), "--help"],
+            [str(Path(sysconfig.get_path("scripts")) / (command + (".exe" if sys.platform == "win32" else ""))), "--help"],
             cwd=tmp_path,
             capture_output=True,
             check=True,

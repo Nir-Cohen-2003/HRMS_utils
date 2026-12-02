@@ -1,5 +1,5 @@
 context:
-  version: "0.10.3"
+  version: "0.11.0"
   python_min: "3.12"
 
 package:
@@ -7,24 +7,34 @@ package:
   version: ${{ version }}
 
 source:
-  path: ..
-  use_gitignore: true
+  - path: ../src
+    target_directory: HRMS_utils/src
+    use_gitignore: true
+    filter:
+      exclude:
+        - target
+        - "**/__pycache__"
+        - "**/*.pyc"
+        - hrms_utils/data/__init__.py
+        - hrms_utils/data/msdial_console_params_positive.txt
+  - path: ../native_dependencies/COSMolKit
+    target_directory: HRMS_utils/native_dependencies/COSMolKit
+    use_gitignore: true
+  - path: ../LICENSE
+    target_directory: HRMS_utils
 
 build:
-  script: |
-    export CARGO_HOME="$SRC_DIR/../.cache/rattler-cargo-home"
-    export CARGO_TARGET_DIR="$SRC_DIR/../.cache/rattler-cargo-target"
-
-    # 2. Enable sccache
-    export RUSTC_WRAPPER="sccache"
-
-    # 3. Build the package (the Python/Rust extension lives in the src/ subdir)
-    python -m build "$SRC_DIR/src" --wheel --outdir "$SRC_DIR/../dist/wheels" --no-isolation --skip-dependency-check
-    mkdir -p "$RECIPE_DIR/../dist"
-    cp "$SRC_DIR/../dist/wheels/"*.whl "$RECIPE_DIR/../dist/"
-    python -m pip install "$SRC_DIR/../dist/wheels/"*.whl --no-deps --no-build-isolation -vv
+  number: 2
+  script:
+    file: build.py
+    interpreter: python
   python:
     version_independent: true # Key setting for ABI3
+    entry_points:
+      - hrms-msdial-annotate = hrms_utils.cli.msdial_annotation:cli_main
+      - build-spectral-library = hrms_utils.cli.process_spectral_library:main
+      - hrms-isotope-calibrate = hrms_utils.cli.isotope_calibration:cli_main
+      - hrms-positive-msdial-annotate = hrms_utils.cli.positive_msdial_annotation:cli_main
 
 requirements:
   ignore_run_exports:
@@ -32,9 +42,11 @@ requirements:
       - python_abi
   build:
     - ${{ compiler('c') }}
+    - ${{ compiler('cxx') }}
+    - python
     - cargo-bundle-licenses
-    - rust >=1.91.0
-    - rust-src >=1.91.0
+    - rust >=1.100.0
+    - rust-src >=1.100.0
     - rattler-build >=0.48.0
     - cmake
     - ninja
@@ -49,11 +61,9 @@ requirements:
     - ninja
   run:
     - python >=${{ python_min }}
-    - polars >=1.41,<2
+    - polars ==2.2.0
     - dataframely >=2.0.0,<3
-    - rdkit >=2024.0.0
     - numpy >=1.20.0
-    - parallel_rdkit
     - scipy
     - matplotlib >=3.8.0
     - pymzml >2.5.0
@@ -68,7 +78,8 @@ requirements:
     - xlsxwriter
     - connectorx
     - sqlalchemy
-    - thermorawfileparser
+    - if: linux
+      then: thermorawfileparser
 
 tests:
   - python:
@@ -81,7 +92,14 @@ tests:
 about:
   homepage: https://github.com/Nir-Cohen-2003/HRMS_utils
   # license: Apache 2.0
-  license_file: LICENSE
+  license_file:
+    - HRMS_utils/LICENSE
+    - HRMS_utils/native_dependencies/COSMolKit/LICENSE
+    - HRMS_utils/src/licenses/RingDecomposerLib.LICENSE
+    - HRMS_utils/src/licenses/InChI.LICENSE
+    - HRMS_utils/src/licenses/musl.NOTICE
+    - HRMS_utils/src/licenses/LGPL-2.1.LICENSE
+    - HRMS_utils/src/licenses/SOURCE-NOTICES
   summary: fast usitlisites for HRMS data processing
   description: |
     polars based processing of spectral libraries, chromatogram and more. Rust based polars extension for core computational steps such as mass decomposition, spectra cleaning, spectral simailrity etc.

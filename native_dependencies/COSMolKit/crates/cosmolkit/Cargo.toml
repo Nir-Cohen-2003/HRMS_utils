@@ -1,0 +1,391 @@
+[package]
+name = "cosmolkit"
+description = "Rust-native cheminformatics and structural biology toolkit for molecules, SMILES, SDF, molecular graphs, conformers, and AI-ready workflows"
+keywords = ["cheminformatics", "molecule", "smiles", "sdf", "bioinformatics"]
+categories = ["science", "parser-implementations", "data-structures"]
+repository = "https://github.com/cosmol-studio/COSMolKit"
+homepage = "https://tools.cosmol.org/"
+documentation = "https://docs.rs/cosmolkit"
+readme = "./README.md"
+license.workspace = true
+version.workspace = true
+edition.workspace = true
+autoexamples = false
+
+[lib]
+name = "cosmolkit"
+path = "src/lib.rs"
+
+[[test]]
+name = "fragments_api"
+required-features = ["cap-transforms", "cap-smiles"]
+
+[[test]]
+name = "avalon_api"
+required-features = ["cap-fingerprints", "cap-smiles"]
+
+[package.metadata.docs.rs]
+features = ["full"]
+no-default-features = true
+
+[features]
+default = ["full"]
+runtime-invariants = ["cosmolkit-model/runtime-invariants"]
+op-contracts = ["cosmolkit-model/op-contracts"]
+op-contracts-strict = ["runtime-invariants", "op-contracts"]
+full = [
+    "core",
+    "bio",
+    "conformer",
+    "depict",
+    "descriptors",
+    "fingerprints",
+    "fragmentation",
+    "inchi",
+    "search",
+    "tautomer",
+    "stereoisomers",
+    "reaction",
+]
+
+# Public bundles expose only their declared domain prerequisites.
+core = [
+    "cap-smiles",
+    "cap-hydrogens", "cap-valence", "cap-radicals", "cap-rings",
+    "cap-matrices", "cap-transforms", "cap-stereo", "cap-kekulize",
+    "cap-aromaticity", "cap-sanitize", "cap-io", "cap-serialization", "cap-batch",
+]
+bio = ["cap-bio"]
+descriptors = ["cap-descriptors", "core"]
+tautomer = ["cap-tautomer", "search"]
+conformer = ["cap-conformer", "cap-confseq", "cap-alignment", "cap-forcefields", "core"]
+fingerprints = ["cap-fingerprints", "cap-hashing", "core"]
+fragmentation = ["cap-fragmentation", "core"]
+search = ["cap-search", "core"]
+reaction = ["cap-reaction", "search"]
+stereoisomers = ["cap-stereoisomers", "core"]
+depict = ["cap-depict", "core"]
+inchi = ["cap-inchi", "core"]
+
+# Internal algorithm reuse does not enable unrelated public capabilities.
+# Shared model/core implementation dependencies do not select all core algorithms.
+cap-alignment = ["dep:cosmolkit-alignment", "dep:cosmolkit-core"]
+cap-batch = ["dep:cosmolkit-batch", "cap-io"]
+cap-bio = ["dep:cosmolkit-bio", "dep:cosmolkit-io", "cosmolkit-io/bio"]
+cap-conformer = ["dep:cosmolkit-conformer", "cap-forcefields", "cap-alignment", "cap-io"]
+cap-hydrogens = ["dep:cosmolkit-core"]
+cap-confseq = ["dep:cosmolkit-conformer", "cap-conformer"]
+cap-depict = ["dep:cosmolkit-search", "dep:cosmolkit-depict", "cosmolkit-io?/depict"]
+cap-descriptors = ["dep:cosmolkit-search", "dep:cosmolkit-descriptors", "dep:cosmolkit-core"]
+# Avalon uses stereo MOL conversion, including writer-local coordinates.
+# This internal dependency does not select the public cap-depict APIs.
+cap-fingerprints = ["dep:serde_json", "dep:cosmolkit-depict", "dep:cosmolkit-search", "dep:cosmolkit-smiles", "dep:cosmolkit-fingerprints", "dep:cosmolkit-core", "cap-io", "cosmolkit-io/depict"]
+cap-forcefields = ["dep:cosmolkit-search", "dep:cosmolkit-forcefields", "dep:cosmolkit-core"]
+cap-hashing = ["dep:cosmolkit-fingerprints", "dep:cosmolkit-core"]
+cap-inchi = ["dep:cosmolkit-inchi", "dep:cosmolkit-core"]
+cap-io = ["dep:cosmolkit-io", "cosmolkit-io/molecule", "dep:cosmolkit-core"]
+cap-msready = ["dep:cosmolkit-msready"]
+cap-matrices = ["dep:cosmolkit-core"]
+cap-transforms = ["dep:cosmolkit-core"]
+cap-fragmentation = ["cap-transforms", "dep:cosmolkit-search", "dep:cosmolkit-reaction"]
+cap-search = ["dep:cosmolkit-search", "cosmolkit-search/smiles-integration", "cosmolkit-search/mcs", "cosmolkit-io?/search", "cap-smiles"]
+cap-serialization = ["cap-io", "cosmolkit-io/binary"]
+cap-smiles = ["dep:cosmolkit-smiles", "dep:cosmolkit-core"]
+cap-stereo = ["dep:cosmolkit-core", "dep:cosmolkit-stereo"]
+cap-stereoisomers = ["dep:cosmolkit-core", "dep:cosmolkit-stereo", "cosmolkit-stereo/enumeration", "dep:cosmolkit-smiles", "dep:num-bigint", "cap-stereo"]
+cap-tautomer = ["dep:cosmolkit-tautomer", "dep:cosmolkit-core", "cap-search"]
+cap-valence = ["dep:cosmolkit-core"]
+cap-radicals = ["dep:cosmolkit-core"]
+cap-reaction = ["dep:cosmolkit-reaction", "dep:cosmolkit-core", "cap-search"]
+cap-rings = ["dep:cosmolkit-core"]
+cap-kekulize = ["dep:cosmolkit-core"]
+cap-aromaticity = ["dep:cosmolkit-core"]
+cap-sanitize = ["dep:cosmolkit-core"]
+
+[dependencies]
+serde_json = { version = "1", optional = true, features = ["float_roundtrip"] }
+num-bigint = { workspace = true, optional = true }
+cosmolkit-model = { version = "0.6.4", path = "../cosmolkit-model" }
+cosmolkit-macros = { version = "0.6.4", path = "../cosmolkit-macros" }
+cosmolkit-core = { version = "0.6.4", path = "../cosmolkit-core", optional = true }
+cosmolkit-reaction = { version = "0.6.4", path = "../cosmolkit-reaction", optional = true }
+cosmolkit-descriptors = { version = "0.6.4", path = "../cosmolkit-descriptors", optional = true }
+cosmolkit-alignment = { version = "0.6.4", path = "../cosmolkit-alignment", optional = true }
+cosmolkit-batch = { version = "0.6.4", path = "../cosmolkit-batch", optional = true }
+cosmolkit-bio = { version = "0.6.4", path = "../cosmolkit-bio", optional = true }
+cosmolkit-conformer = { version = "0.6.4", path = "../cosmolkit-conformer", optional = true }
+cosmolkit-depict = { version = "0.6.4", path = "../cosmolkit-depict", optional = true }
+cosmolkit-fingerprints = { version = "0.6.4", path = "../cosmolkit-fingerprints", optional = true }
+cosmolkit-forcefields = { version = "0.6.4", path = "../cosmolkit-forcefields", optional = true }
+cosmolkit-inchi = { version = "0.6.4", path = "../cosmolkit-inchi", optional = true }
+cosmolkit-io = { version = "0.6.4", path = "../cosmolkit-io", optional = true, default-features = false }
+cosmolkit-search = { version = "0.6.4", path = "../cosmolkit-search", optional = true, default-features = false }
+cosmolkit-smiles = { version = "0.6.4", path = "../cosmolkit-smiles", optional = true }
+cosmolkit-stereo = { version = "0.6.4", path = "../cosmolkit-stereo", optional = true, default-features = false }
+cosmolkit-tautomer = { version = "0.6.4", path = "../cosmolkit-tautomer", optional = true }
+
+cosmolkit-msready = { version = "0.6.4", path = "../cosmolkit-msready", optional = true }
+
+[dev-dependencies]
+serde_json = { version = "1", features = ["float_roundtrip"] }
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.11"
+toml = "1.1"
+
+# Registered examples use the same capability gates as their public API calls.
+# confseq_decode_backends and read_xyz remain unregistered until their APIs compile.
+[[example]]
+name = "binding_contract_manifest"
+path = "examples/binding_contract_manifest.rs"
+
+[[example]]
+name = "ciplabeler"
+required-features = ["cap-smiles", "cap-stereo"]
+
+[[example]]
+name = "conformer_generation"
+required-features = ["cap-smiles", "cap-hydrogens", "cap-sanitize", "cap-conformer", "cap-forcefields"]
+
+[[example]]
+name = "draw_png"
+required-features = ["cap-smiles", "cap-depict"]
+
+[[example]]
+name = "draw_svg"
+required-features = ["cap-smiles", "cap-depict"]
+
+[[example]]
+name = "forcefield_optimization"
+required-features = ["cap-smiles", "cap-hydrogens", "cap-sanitize", "cap-transforms", "cap-forcefields"]
+
+[[example]]
+name = "layered_fingerprint"
+required-features = ["cap-smiles", "cap-fingerprints"]
+
+[[example]]
+name = "molalign_rmsd"
+required-features = ["cap-smiles", "cap-transforms", "cap-alignment"]
+
+[[example]]
+name = "pattern_fingerprint"
+required-features = ["cap-smiles", "cap-fingerprints"]
+
+[[example]]
+name = "protein_from_pdb"
+required-features = ["cap-bio"]
+
+[[example]]
+name = "read_pdb_alpha_carbons"
+required-features = ["cap-bio"]
+
+[[example]]
+name = "sdf_to_smiles"
+required-features = ["cap-io", "cap-smiles"]
+
+[[example]]
+name = "smiles_write_options"
+required-features = ["cap-smiles"]
+
+[[example]]
+name = "topological_torsion_fingerprint"
+required-features = ["cap-smiles", "cap-fingerprints"]
+
+[[test]]
+name = "residue_code_serde"
+required-features = ["cap-bio"]
+
+[[test]]
+name = "migration_bio_read_api"
+required-features = ["cap-bio"]
+
+[[test]]
+name = "migration_bio_residue_api"
+required-features = ["cap-bio"]
+
+[[test]]
+name = "migration_bio_hierarchy_api"
+required-features = ["cap-bio"]
+
+[[test]]
+name = "migration_bio_protein_api"
+required-features = ["cap-bio"]
+
+[[test]]
+name = "migration_io_bio_pdb_api"
+required-features = ["cap-bio"]
+
+[[test]]
+name = "migration_io_bio_mmcif_api"
+required-features = ["cap-bio"]
+
+[[test]]
+name = "migration_bio_privacy"
+required-features = ["cap-bio"]
+
+# Facade API regressions must request the capability whose API they exercise.
+# Minimal builds still run capability-independent model/runtime regressions.
+[[test]]
+name = "migration_bio_selection_api"
+required-features = ["cap-bio"]
+
+[[test]]
+name = "migration_chem_aromaticity_api"
+required-features = ["cap-aromaticity"]
+
+[[test]]
+name = "migration_chem_kekulize_api"
+required-features = ["cap-kekulize"]
+
+[[test]]
+name = "migration_chem_sanitize_api"
+required-features = ["cap-sanitize"]
+
+[[test]]
+name = "migration_core_fast_rings_api"
+required-features = ["cap-rings"]
+
+[[test]]
+name = "migration_core_ring_families_api"
+required-features = ["cap-rings"]
+
+[[test]]
+name = "migration_core_matrices_api"
+required-features = ["cap-matrices"]
+
+[[test]]
+name = "migration_core_potential_api"
+required-features = ["cap-stereo"]
+
+[[test]]
+name = "migration_core_structure_tags_api"
+required-features = ["cap-stereo"]
+
+[[test]]
+name = "migration_st_cip_labels_api"
+required-features = ["cap-stereo"]
+
+[[test]]
+name = "migration_core_radicals_api"
+required-features = ["cap-radicals"]
+
+[[test]]
+name = "migration_core_transforms_api"
+required-features = ["cap-transforms"]
+
+[[test]]
+name = "migration_core_valence_api"
+required-features = ["cap-valence"]
+
+[[test]]
+name = "migration_draw_layout_api"
+required-features = ["cap-depict"]
+
+[[test]]
+name = "migration_h_add_stereo_api"
+required-features = ["cap-hydrogens"]
+
+[[test]]
+name = "migration_h_remove_state_api"
+required-features = ["cap-hydrogens"]
+
+[[test]]
+name = "migration_io_sdf_read_api"
+required-features = ["cap-io"]
+
+[[test]]
+name = "migration_smi_parser_api"
+required-features = ["cap-smiles"]
+
+[[test]]
+name = "migration_run_state_api"
+required-features = ["op-contracts-strict"]
+
+[[test]]
+name = "migration_run_multiple"
+required-features = ["op-contracts-strict"]
+
+[[test]]
+name = "migration_uff_parameter_query"
+required-features = ["cap-forcefields", "cap-smiles", "cap-valence", "cap-hydrogens"]
+
+[[test]]
+name = "migration_d02_descriptor_projection"
+required-features = ["cap-descriptors", "cap-smiles"]
+
+[[test]]
+name = "bio157_conversion"
+required-features = ["cap-bio", "cap-io"]
+
+# Compile each public API test only with all capabilities used by its body.
+
+[[test]]
+name = "bio_pdb_output"
+required-features = ["cap-bio"]
+
+[[test]]
+name = "canonical_atom_code_explanation"
+required-features = ["cap-fingerprints"]
+
+[[test]]
+name = "cip_computed_property"
+required-features = ["cap-stereo", "cap-smiles"]
+
+[[test]]
+name = "conformer_public_contract"
+required-features = ["cap-conformer", "cap-transforms", "cap-smiles", "cap-hydrogens"]
+
+[[test]]
+name = "migration_coordinate_input_api"
+required-features = ["cap-transforms"]
+
+[[test]]
+name = "migration_native_stereo_queries"
+required-features = ["cap-smiles", "cap-stereo"]
+
+[[test]]
+name = "migration_uff_remaining"
+required-features = ["cap-forcefields", "cap-smiles", "cap-valence", "cap-hydrogens", "cap-rings", "cap-kekulize", "cap-aromaticity", "cap-sanitize", "cap-io"]
+
+[[test]]
+name = "mmff_properties_regressions"
+required-features = ["cap-forcefields", "cap-smiles", "cap-hydrogens"]
+
+[[test]]
+name = "pattern_fingerprint_public_api"
+required-features = ["cap-fingerprints", "cap-smiles", "cap-search"]
+
+[[test]]
+name = "native_archive_v2"
+required-features = ["cap-serialization"]
+
+[[test]]
+name = "persistent_forcefields_api"
+required-features = ["cap-forcefields", "cap-smiles", "cap-valence"]
+
+[[test]]
+name = "recovery_rdkit_chem01"
+required-features = ["cap-smiles"]
+
+[[test]]
+name = "recovery_rdkit_chem04"
+required-features = ["cap-stereo", "cap-fingerprints", "cap-batch"]
+
+[[test]]
+name = "recovery_rdkit_chem17"
+required-features = ["cap-smiles", "cap-sanitize"]
+
+[[test]]
+name = "recovery_rdkit_chem29"
+required-features = ["cap-batch", "cap-smiles"]
+
+[[test]]
+name = "msready"
+required-features = ["cap-msready", "cap-smiles"]
+
+[[example]]
+name = "msready"
+required-features = ["cap-smiles", "cap-msready"]
+
+[[test]]
+name = "bulk_similarity"
+required-features = ["cap-fingerprints", "cap-smiles", "cap-batch"]

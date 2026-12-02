@@ -1,0 +1,34 @@
+[package]
+name = "cosmolkit-conformer"
+description = "Conformer generation and distance geometry over detached model values"
+keywords = ["cheminformatics", "conformer", "distance-geometry"]
+categories = ["science", "algorithms"]
+repository.workspace = true
+homepage.workspace = true
+license.workspace = true
+version.workspace = true
+edition.workspace = true
+readme = "../cosmolkit/README.md"
+documentation = "https://docs.rs/cosmolkit"
+
+[dependencies]
+cosmolkit-macros = { path = "../cosmolkit-macros", version = "0.6.4" }
+cosmolkit-model = { version = "0.6.4", path = "../cosmolkit-model" }
+thiserror = "2.0"
+serde = "1"
+serde_json = { version = "1.0", features = ["raw_value"] }
+cosmolkit-core = { version = "0.6.4", path = "../cosmolkit-core", default-features = false }
+libc = "0.2"
+web-time = "1.1"
+
+cosmolkit-forcefields = { version = "0.6.4", path = "../cosmolkit-forcefields" }
+
+cosmolkit-alignment = { version = "0.6.4", path = "../cosmolkit-alignment" }
+
+cosmolkit-search = { version = "0.6.4", path = "../cosmolkit-search", default-features = false }
+
+[dev-dependencies]
+cosmolkit-model = { version = "0.6.4", path = "../cosmolkit-model", features = ["runtime-invariants", "op-contracts"] }
+cosmolkit-smiles = { version = "0.6.4", path = "../cosmolkit-smiles" }
+
+cosmolkit-io = { version = "0.6.4", path = "../cosmolkit-io", default-features = false, features = ["molecule"] }

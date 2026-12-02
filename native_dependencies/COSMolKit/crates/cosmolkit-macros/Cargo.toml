@@ -1,0 +1,19 @@
+[package]
+name = "cosmolkit-macros"
+description = "Next-generation operation body macros for COSMolKit"
+repository.workspace = true
+homepage.workspace = true
+license.workspace = true
+version.workspace = true
+edition.workspace = true
+readme = "../cosmolkit/README.md"
+documentation = "https://docs.rs/cosmolkit"
+
+[lib]
+name = "cosmolkit_macros"
+proc-macro = true
+
+[dependencies]
+proc-macro2 = "1.0"
+quote = "1.0"
+syn = { version = "3.0", features = ["full", "visit-mut"] }

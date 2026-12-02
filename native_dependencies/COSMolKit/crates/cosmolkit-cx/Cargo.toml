@@ -1,0 +1,20 @@
+[package]
+name = "cosmolkit-cx"
+description = "Shared CXSMILES extension syntax layer for COSMolKit parsers"
+keywords = ["chemistry", "cxsmiles", "smiles", "smarts", "parser"]
+categories = ["parsing", "science"]
+repository.workspace = true
+homepage.workspace = true
+license.workspace = true
+version.workspace = true
+edition.workspace = true
+readme = "../cosmolkit/README.md"
+documentation = "https://docs.rs/cosmolkit"
+
+[lib]
+name = "cosmolkit_cx"
+path = "src/lib.rs"
+
+[dependencies]
+cosmolkit-model = { version = "0.6.4", path = "../cosmolkit-model" }
+cosmolkit-core = { version = "0.6.4", path = "../cosmolkit-core" }
