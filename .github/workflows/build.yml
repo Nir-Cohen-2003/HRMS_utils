@@ -15,6 +15,7 @@ on:
 
 jobs:
   build:
+    if: github.ref != 'refs/tags/v0.11.0-build3-publish'
     name: Build and test ${{ matrix.platform }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 360
@@ -99,9 +100,75 @@ jobs:
             cd "$GITHUB_WORKSPACE/release-artifacts/release-$platform"
             mapfile -t archives < <(find . -maxdepth 1 -name 'hrms_utils-0.11.0-*.conda')
             test "${#archives[@]}" -eq 1
-            test "$(wc -l < SHA256SUMS)" -eq 1
-            test "$(awk '{print $2}' SHA256SUMS)" = "${archives[0]#./}"
-            sha256sum -c SHA256SUMS
+            mapfile -t checksums < <(tr -d '\r' < SHA256SUMS)
+            test "${#checksums[@]}" -eq 1
+            pattern='^([[:xdigit:]]{64})[[:space:]][[:space:]*](.+)$'
+            [[ "${checksums[0]}" =~ $pattern ]]
+            test "${BASH_REMATCH[2]}" = "${archives[0]#./}"
+            printf '%s  %s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" | sha256sum -c -
+          done
+          for platform in linux-64 win-64; do
+            cd "$GITHUB_WORKSPACE/release-artifacts/release-$platform"
+            mapfile -t archives < <(find . -maxdepth 1 -name 'hrms_utils-0.11.0-*.conda')
+            pixi upload prefix --channel nir-cohen "${archives[0]}"
+            pixi upload anaconda --owner Nir_Cohen --channel main "${archives[0]}"
+          done
+
+  publish_build3_retry:
+    if: github.event_name == 'push' && github.ref == 'refs/tags/v0.11.0-build3-publish'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Verify original release run and both build jobs
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const run_id = 46892215299;
+            const {data: run} = await github.rest.actions.getWorkflowRun({owner, repo, run_id});
+            const {data: workflow} = await github.rest.actions.getWorkflow({owner, repo, workflow_id: 'build.yml'});
+            if (run.repository.full_name !== `${owner}/${repo}` || run.workflow_id !== workflow.id ||
+                run.head_sha !== 'eb9eeda394ade9ddcb13504bd0ac07c8247899c0' ||
+                run.event !== 'push' || run.head_branch !== 'v0.11.0-build3' ||
+                run.status !== 'completed' || run.conclusion !== 'failure') {
+              throw new Error('Original workflow run identity or conclusion does not match the approved release.');
+            }
+            const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {owner, repo, run_id, per_page: 100});
+            const builds = jobs.filter(job => job.name.startsWith('Build and test '));
+            const expected = ['Build and test linux-64', 'Build and test win-64'];
+            if (builds.length !== 2 || expected.some(name => !builds.some(job => job.name === name && job.status === 'completed' && job.conclusion === 'success'))) {
+              throw new Error('Expected both original native build jobs to have succeeded.');
+            }
+      - uses: prefix-dev/setup-pixi@v0.11.3
+        with:
+          pixi-version: v0.84.0
+          run-install: false
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: 46892215299
+          artifact-ids: '15610457791,15615805118'
+          path: release-artifacts
+      - name: Verify checksums and upload the exact tested archives
+        shell: bash
+        env:
+          PREFIX_API_KEY: ${{ secrets.PREFIX_API_KEY }}
+          ANACONDA_API_KEY: ${{ secrets.ANACONDA_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          for platform in linux-64 win-64; do
+            cd "$GITHUB_WORKSPACE/release-artifacts/release-$platform"
+            mapfile -t archives < <(find . -maxdepth 1 -name 'hrms_utils-0.11.0-*.conda')
+            test "${#archives[@]}" -eq 1
+            mapfile -t checksums < <(tr -d '\r' < SHA256SUMS)
+            test "${#checksums[@]}" -eq 1
+            pattern='^([[:xdigit:]]{64})[[:space:]][[:space:]*](.+)$'
+            [[ "${checksums[0]}" =~ $pattern ]]
+            test "${BASH_REMATCH[2]}" = "${archives[0]#./}"
+            printf '%s  %s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" | sha256sum -c -
           done
           for platform in linux-64 win-64; do
             cd "$GITHUB_WORKSPACE/release-artifacts/release-$platform"
