@@ -15,7 +15,7 @@ on:
 
 jobs:
   build:
-    if: github.ref != 'refs/tags/v0.11.0-build3-publish'
+    if: '!startsWith(github.ref, ''refs/tags/v0.11.0-build3-publish'')'
     name: Build and test ${{ matrix.platform }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 360
@@ -107,15 +107,43 @@ jobs:
             test "${BASH_REMATCH[2]}" = "${archives[0]#./}"
             printf '%s  %s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" | sha256sum -c -
           done
+          prefix_present=()
           for platform in linux-64 win-64; do
             cd "$GITHUB_WORKSPACE/release-artifacts/release-$platform"
             mapfile -t archives < <(find . -maxdepth 1 -name 'hrms_utils-0.11.0-*.conda')
-            pixi upload prefix --channel nir-cohen "${archives[0]}"
+            archive_name="${archives[0]#./}"
+            repodata=$(mktemp)
+            curl --fail --silent --show-error --location "https://prefix.dev/nir-cohen/$platform/repodata.json" > "$repodata"
+            jq -e 'type == "object" and (."packages.conda" | type == "object")' "$repodata" > /dev/null
+            if jq -e --arg name "$archive_name" '."packages.conda" | has($name)' "$repodata" > /dev/null; then
+              remote_hash=$(jq -er --arg name "$archive_name" '."packages.conda"[$name].sha256 | select(type == "string" and length == 64)' "$repodata")
+              local_hash=$(sha256sum "${archives[0]}" | cut -d' ' -f1)
+              test "$remote_hash" = "$local_hash"
+              prefix_present+=(yes)
+            else
+              prefix_present+=(no)
+            fi
+            rm "$repodata"
+          done
+          index=0
+          for platform in linux-64 win-64; do
+            cd "$GITHUB_WORKSPACE/release-artifacts/release-$platform"
+            mapfile -t archives < <(find . -maxdepth 1 -name 'hrms_utils-0.11.0-*.conda')
+            if [ "${prefix_present[$index]}" = no ]; then
+              pixi upload prefix --channel nir-cohen "${archives[0]}"
+            else
+              echo "Prefix already contains the identical $platform archive."
+            fi
+            index=$((index + 1))
+          done
+          for platform in linux-64 win-64; do
+            cd "$GITHUB_WORKSPACE/release-artifacts/release-$platform"
+            mapfile -t archives < <(find . -maxdepth 1 -name 'hrms_utils-0.11.0-*.conda')
             pixi upload anaconda --owner Nir_Cohen --channel main "${archives[0]}"
           done
 
   publish_build3_retry:
-    if: github.event_name == 'push' && github.ref == 'refs/tags/v0.11.0-build3-publish'
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v0.11.0-build3-publish')
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -170,9 +198,37 @@ jobs:
             test "${BASH_REMATCH[2]}" = "${archives[0]#./}"
             printf '%s  %s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" | sha256sum -c -
           done
+          prefix_present=()
           for platform in linux-64 win-64; do
             cd "$GITHUB_WORKSPACE/release-artifacts/release-$platform"
             mapfile -t archives < <(find . -maxdepth 1 -name 'hrms_utils-0.11.0-*.conda')
-            pixi upload prefix --channel nir-cohen "${archives[0]}"
+            archive_name="${archives[0]#./}"
+            repodata=$(mktemp)
+            curl --fail --silent --show-error --location "https://prefix.dev/nir-cohen/$platform/repodata.json" > "$repodata"
+            jq -e 'type == "object" and (."packages.conda" | type == "object")' "$repodata" > /dev/null
+            if jq -e --arg name "$archive_name" '."packages.conda" | has($name)' "$repodata" > /dev/null; then
+              remote_hash=$(jq -er --arg name "$archive_name" '."packages.conda"[$name].sha256 | select(type == "string" and length == 64)' "$repodata")
+              local_hash=$(sha256sum "${archives[0]}" | cut -d' ' -f1)
+              test "$remote_hash" = "$local_hash"
+              prefix_present+=(yes)
+            else
+              prefix_present+=(no)
+            fi
+            rm "$repodata"
+          done
+          index=0
+          for platform in linux-64 win-64; do
+            cd "$GITHUB_WORKSPACE/release-artifacts/release-$platform"
+            mapfile -t archives < <(find . -maxdepth 1 -name 'hrms_utils-0.11.0-*.conda')
+            if [ "${prefix_present[$index]}" = no ]; then
+              pixi upload prefix --channel nir-cohen "${archives[0]}"
+            else
+              echo "Prefix already contains the identical $platform archive."
+            fi
+            index=$((index + 1))
+          done
+          for platform in linux-64 win-64; do
+            cd "$GITHUB_WORKSPACE/release-artifacts/release-$platform"
+            mapfile -t archives < <(find . -maxdepth 1 -name 'hrms_utils-0.11.0-*.conda')
             pixi upload anaconda --owner Nir_Cohen --channel main "${archives[0]}"
           done
