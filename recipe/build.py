@@ -14,12 +14,14 @@ for cache in source_directory.rglob("__pycache__"):
 for bytecode in source_directory.rglob("*.pyc"):
     bytecode.unlink()
 environment = os.environ.copy()
-environment.setdefault("RUSTC_WRAPPER", "sccache")
 if os.name == "nt":
+    environment["RUSTC_WRAPPER"] = ""
     drive = Path(Path(tempfile.gettempdir()).anchor)
     environment.setdefault("CARGO_HOME", str(drive / "hrms-cargo"))
     environment.setdefault("CARGO_TARGET_DIR", str(drive / "hrms-target"))
     environment.setdefault("CARGO_BUILD_JOBS", "2")
+else:
+    environment.setdefault("RUSTC_WRAPPER", "sccache")
 with tempfile.TemporaryDirectory(prefix="hrms-wheels-") as temporary_directory:
     wheel_directory = Path(temporary_directory)
     subprocess.run(
