@@ -218,7 +218,7 @@ pub fn extract_collision_energy(
                     .field_by_name("energy_list")
                     .alias("collision_energy_list"),
             ])
-            .drop(cols(["_energy_parsed", "collision_energy_raw"]));
+            .drop(cols(["_energy_parsed"]));
     }
     let schema = frame.collect_schema()?;
     let mut missing = Vec::new();

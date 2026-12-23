@@ -16,8 +16,19 @@ fn scan(path: &str) -> PolarsResult<LazyFrame> {
 pub fn native_combine_library_files(frames: Vec<(PyLazyFrame, String)>) -> PyResult<PyLazyFrame> {
     let plans: Vec<LazyFrame> = frames
         .into_iter()
-        .map(|(frame, name)| frame.0.with_column(lit(name).alias("source_file")))
-        .collect();
+        .map(|(frame, name)| {
+            let mut frame = frame.0;
+            if !frame.collect_schema()?.contains("source_row_id") {
+                frame = frame.with_row_index("source_row_id", None);
+            }
+            let schema = frame.collect_schema()?;
+            if schema.contains("inchikey") && !schema.contains("msn_parent_inchikey") {
+                frame = frame.with_column(col("inchikey").alias("msn_parent_inchikey"));
+            }
+            Ok(frame.with_column(lit(name).alias("source_file")))
+        })
+        .collect::<PolarsResult<_>>()
+        .map_err(super::py_error)?;
     let args = UnionArgs {
         to_supertypes: true,
         ..Default::default()
