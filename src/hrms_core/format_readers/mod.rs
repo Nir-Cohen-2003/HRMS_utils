@@ -112,6 +112,8 @@ fn native_parse_mspec(py: Python<'_>, path: &str) -> PyResult<PyLazyFrame> {
         extract(r"(?i)Ion_?mode: (p|n)", "_ion_mode_short"),
         extract(r"(?i)Ion_?mode: (.+)", "ion_mode_full"),
         extract(r"(?i)Precursor_?type: (.+)", "precursor_type"),
+        extract(r"(?mi)^[ \t]*PrecursorMZ:[ \t]*([^\n]*)$", "_msn_precursor_mzs_raw"),
+        extract(r"(?mi)^[ \t]*msN_pathway:[ \t]*([^\n]*)$", "msn_pathway"),
         extract(
             r"(?i)(?:PrecursorMZ|Selected Ion m/z): (\d+\.?\d*)",
             "_precursor_mz_raw",
@@ -215,6 +217,20 @@ fn native_parse_mspec(py: Python<'_>, path: &str) -> PyResult<PyLazyFrame> {
         coalesce(&[col("_precursor_mz_raw"), col("_pepmass")])
             .strict_cast(DataType::Float64)
             .alias("precursor_mz"),
+        when(col("_msn_precursor_mzs_raw").str().contains(
+            lit(r"^[ \t]*[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?[ \t]*(?:,[ \t]*[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?[ \t]*)*$"),
+            true,
+        ))
+        .then(
+            col("_msn_precursor_mzs_raw")
+                .str()
+                .split(lit(","))
+                .list()
+                .eval(element().str().strip_chars(lit(" \t")).cast(DataType::Float64)),
+        )
+        .otherwise(lit(NULL))
+        .alias("msn_precursor_mzs"),
+        col("msn_pathway").str().strip_chars(lit(" \t")),
         coalesce(&[col("_compound_name"), col("_name"), col("_title")]).alias("name"),
         col("mslevel").cast(DataType::Int64),
     ];
@@ -267,6 +283,7 @@ fn native_parse_mspec(py: Python<'_>, path: &str) -> PyResult<PyLazyFrame> {
         "ion_mode_full",
         "_ion_mode_short",
         "_precursor_mz_raw",
+        "_msn_precursor_mzs_raw",
         "_compound_name",
         "_name",
         "_title",
