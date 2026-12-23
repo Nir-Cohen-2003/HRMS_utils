@@ -85,7 +85,9 @@ pub fn parse_collision_energy(
         return Ok(result);
     }
     if values.len() == 1 {
-        if NCE_WORD.is_match(raw) || (!EV_WORD.is_match(raw) && is_orbitrap) {
+        if NCE_WORD.is_match(raw)
+            || (!EV_WORD.is_match(raw) && !EV_SUFFIX.is_match(raw) && is_orbitrap)
+        {
             result.nce = Some(values[0]);
         } else {
             result.ev = Some(values[0]);

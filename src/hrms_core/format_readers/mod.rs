@@ -451,7 +451,7 @@ fn native_parse_mgf(py: Python<'_>, path: &str, includes_msn: bool) -> PyResult<
     fields.push(
         col("entry")
             .str()
-            .extract_all(lit(r"(?m)^(\d+\.\d+)\s+(\d+\.\d+(?:[eE][+-]?\d+)?)$"))
+            .extract_all(lit(r"(?m)^[ \t]*[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?[ \t]+[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?[ \t]*\r?$"))
             .alias("mz_int_pairs"),
     );
     let frame = frame.with_columns(fields).drop(cols(["entry"]));
@@ -503,7 +503,9 @@ fn native_parse_mgf(py: Python<'_>, path: &str, includes_msn: bool) -> PyResult<
                 .eval(
                     element()
                         .str()
-                        .replace_all(lit(r"\s+"), lit(" "), false)
+                        .strip_chars(lit(" \t\r"))
+                        .str()
+                        .replace_all(lit(r"[ \t]+"), lit(" "), false)
                         .str()
                         .split(lit(" "))
                         .list()
@@ -554,7 +556,7 @@ fn native_parse_mgf(py: Python<'_>, path: &str, includes_msn: bool) -> PyResult<
                     .str()
                     .split(lit(","))
                     .list()
-                    .eval(element().str().strip_chars(lit(" "))),
+                    .eval(element().str().strip_chars(lit(" \t\"'"))),
             )
             .otherwise(lit(NULL))
             .alias("msn_fragmentation_methods")]);
@@ -570,6 +572,8 @@ fn native_parse_mgf(py: Python<'_>, path: &str, includes_msn: bool) -> PyResult<
             .list()
             .eval(
                 element()
+                    .str()
+                    .strip_chars(lit(" \t"))
                     .str()
                     .strip_prefix(lit("["))
                     .str()
