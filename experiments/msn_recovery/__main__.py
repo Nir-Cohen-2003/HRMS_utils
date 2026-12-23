@@ -31,6 +31,7 @@ class Configuration:
     similarity_threshold: float
     energy_tolerance_nce: float
     maximum_pairs_per_chunk: int
+    two_bond_cleavage: bool = False
 
 
 def arguments() -> Configuration:
@@ -75,6 +76,11 @@ def arguments() -> Configuration:
     parser.add_argument("--similarity-threshold", type=float, default=0.8)
     parser.add_argument("--energy-tolerance-nce", type=float, default=5.0)
     parser.add_argument("--maximum-pairs-per-chunk", type=int, default=100_000)
+    parser.add_argument(
+        "--two-bond-cleavage",
+        action="store_true",
+        help="Enumerate simultaneous parent ring bond pairs, including speculative reconnection",
+    )
     return Configuration(**vars(parser.parse_args()))
 
 
@@ -101,6 +107,12 @@ def main() -> None:
     if not hasattr(_internal, "native_enumerate_water_losses"):
         raise RuntimeError(
             "Installed hrms_utils lacks native water-loss enumeration; install a compatible build before running recovery"
+        )
+    if configuration.two_bond_cleavage and not hasattr(
+        _internal, "native_enumerate_two_bond_cleavages"
+    ):
+        raise RuntimeError(
+            "Installed hrms_utils lacks native two-bond cleavage enumeration; install a compatible build"
         )
     files = select_spectra_paths(configuration.spectra)
     for path in [
@@ -184,7 +196,9 @@ def main() -> None:
             )
             .with_row_index("row_id")
         )
-        spectra, candidates = recover(frame, configuration.mass_tolerance_ppm)
+        spectra, candidates = recover(
+            frame, configuration.mass_tolerance_ppm, configuration.two_bond_cleavage
+        )
         exclusions = configuration.exclude_basename + (
             [Path(input_file).name] if input_file else []
         )

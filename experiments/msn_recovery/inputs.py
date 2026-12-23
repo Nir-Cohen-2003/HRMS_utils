@@ -370,7 +370,10 @@ def select_recovery_spectra(spectra: pl.LazyFrame) -> pl.LazyFrame:
 
 
 def recover_spectra(
-    spectra: pl.LazyFrame, tolerance: float = 5.0, structures: list[Path] | None = None
+    spectra: pl.LazyFrame,
+    tolerance: float = 5.0,
+    structures: list[Path] | None = None,
+    two_bond_cleavage: bool = False,
 ) -> tuple[pl.DataFrame, pl.DataFrame]:
     """Resolve parents and recover eligible prepared spectra with explicit settings."""
     from .recovery import recover
@@ -381,7 +384,9 @@ def recover_spectra(
         .with_row_index("row_id")
         .collect()
     )
-    return recover(resolve_inline_parents(frame, structures or []), tolerance)
+    return recover(
+        resolve_inline_parents(frame, structures or []), tolerance, two_bond_cleavage
+    )
 
 
 def resolve_parents(keys: pl.Series, paths: list[Path]) -> pl.DataFrame:

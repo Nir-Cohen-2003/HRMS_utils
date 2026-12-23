@@ -448,8 +448,90 @@ def enumerate_water_matches(
     return matches
 
 
+def enumerate_two_bond_matches(
+    decomposed: pl.DataFrame, ion_modes: pl.DataFrame, matches: pl.DataFrame
+) -> pl.DataFrame:
+    """Match bounded simultaneous cuts against measured ionic compositions."""
+    from hrms_utils import _internal
+
+    if not hasattr(_internal, "native_enumerate_two_bond_cleavages"):
+        raise RuntimeError(
+            "Installed hrms_utils lacks native two-bond cleavage enumeration; install a compatible build"
+        )
+    matches = matches.with_columns(
+        pl.lit(None, dtype=pl.List(pl.Int64)).alias("first_bond_atom_indices"),
+        pl.lit(None, dtype=pl.List(pl.Int64)).alias("retained_atom_indices"),
+    )
+    targets = (
+        decomposed.join(ion_modes, on="mode")
+        .with_columns(
+            (
+                pl.col("ion_formula").cast(pl.Array(pl.Int64, 12)) - pl.col("hydrogen")
+            ).alias("neutral_formula")
+        )
+        .filter(
+            (pl.col("neutral_formula").arr.min() >= 0)
+            & (pl.col("neutral_formula").arr.sum() > 0)
+        )
+        .select("smiles", "neutral_formula")
+        .unique()
+        .group_by("smiles")
+        .agg(pl.col("neutral_formula").arr.to_list().alias("targets"))
+    )
+    if targets.is_empty():
+        return matches
+    records = _internal.native_enumerate_two_bond_cleavages(
+        targets.select("smiles", "targets").rows()
+    )
+    products = pl.DataFrame(
+        records,
+        schema={
+            "smiles": pl.String,
+            "component_smiles": pl.String,
+            "first_bond_index": pl.Int64,
+            "first_bond_atom_indices": pl.List(pl.Int64),
+            "bond_index": pl.Int64,
+            "bond_atom_indices": pl.List(pl.Int64),
+            "cut_path": pl.String,
+            "retained_atom_indices": pl.List(pl.Int64),
+        },
+        orient="row",
+    )
+    if products.is_empty():
+        return matches
+    distinct_products = products.get_column("component_smiles").unique()
+    products = (
+        products.join(
+            pl.DataFrame(
+                {
+                    "component_smiles": distinct_products,
+                    "component_formula": smiles_to_formula(distinct_products),
+                }
+            ),
+            on="component_smiles",
+        )
+        .join(ion_modes, how="cross")
+        .with_columns(
+            (pl.col("component_formula") + pl.col("hydrogen"))
+            .cast(pl.Array(pl.Int32, 12))
+            .alias("ion_formula")
+        )
+        .filter(pl.col("ion_formula").arr.min() >= 0)
+    )
+    new_matches = (
+        decomposed.join(products, on=["smiles", "mode", "ion_formula"])
+        .with_columns(
+            pl.lit(None, dtype=pl.String).alias("intermediate_smiles"),
+            pl.lit(None, dtype=pl.List(pl.Int64)).alias("elimination_site"),
+            pl.lit(None, dtype=pl.List(pl.Int64)).alias("first_elimination_site"),
+        )
+        .select(matches.columns)
+    )
+    return pl.concat([matches, new_matches]).unique()
+
+
 def recover(
-    spectra: pl.DataFrame, tolerance: float
+    spectra: pl.DataFrame, tolerance: float, two_bond_cleavage: bool = False
 ) -> tuple[pl.DataFrame, pl.DataFrame]:
     if "raw_charge" not in spectra.columns:
         spectra = spectra.with_columns(
@@ -698,6 +780,21 @@ def recover(
         working, decomposed, ion_modes, matches, components
     )
 
+    if two_bond_cleavage:
+        matches = enumerate_two_bond_matches(decomposed, ion_modes, matches)
+
+    provenance_columns = [
+        "cut_path",
+        "intermediate_smiles",
+        "first_bond_index",
+        "bond_index",
+        "bond_atom_indices",
+        "elimination_site",
+        "first_elimination_site",
+    ]
+    if two_bond_cleavage:
+        provenance_columns.extend(["first_bond_atom_indices", "retained_atom_indices"])
+
     if not matches.is_empty():
         identities = native_structure_identity_lookup(
             matches.get_column("component_smiles").unique()
@@ -721,15 +818,7 @@ def recover(
                 pl.col("ion_formula").first(),
                 pl.col("ion_formula_string").first(),
                 pl.col("mass_error_ppm").first(),
-                pl.struct(
-                    "cut_path",
-                    "intermediate_smiles",
-                    "first_bond_index",
-                    "bond_index",
-                    "bond_atom_indices",
-                    "elimination_site",
-                    "first_elimination_site",
-                ).alias("cut_provenance"),
+                pl.struct(provenance_columns).alias("cut_provenance"),
             )
             .with_row_index("candidate_id")
         )
@@ -757,6 +846,14 @@ def recover(
                             "bond_atom_indices": pl.List(pl.Int64),
                             "elimination_site": pl.List(pl.Int64),
                             "first_elimination_site": pl.List(pl.Int64),
+                            **(
+                                {
+                                    "first_bond_atom_indices": pl.List(pl.Int64),
+                                    "retained_atom_indices": pl.List(pl.Int64),
+                                }
+                                if two_bond_cleavage
+                                else {}
+                            ),
                         }
                     )
                 ),
