@@ -1,24 +1,28 @@
-"""Recover and compare MSnLib fragment hypotheses."""
+"""Recover MSn fragment hypotheses and compare independent MS2 spectra."""
 
 from __future__ import annotations
-
 import argparse
 from dataclasses import asdict, dataclass
-from pathlib import Path
 import json
-
+from pathlib import Path
+import tempfile
 import polars as pl
 from hrms_utils.formats.mgf import parse_mgf
 from .comparison import ComparisonConfiguration, clean_peaks, compare
+from .inputs import read_input, resolve_parents
 from .recovery import recover
+from .summary import summarize
 
 
 @dataclass(frozen=True)
 class Configuration:
+    source: str
     input_file: Path | None
-    input_directory: Path
+    input_directory: Path | None
     reference: Path
     output_directory: Path
+    structures: list[Path]
+    exclude_basename: list[str]
     mass_tolerance_ppm: float
     similarity_threshold: float
     energy_tolerance_nce: float
@@ -27,65 +31,98 @@ class Configuration:
 
 def arguments() -> Configuration:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--input-file", type=Path)
     parser.add_argument(
+        "--source",
+        choices=["msnlib", "nist"],
+        required=True,
+        help="Input format and reference-exclusion policy: MSnLib MGF or NIST MSPEC",
+    )
+    inputs = parser.add_mutually_exclusive_group(required=True)
+    inputs.add_argument(
+        "--input-file",
+        type=Path,
+        help="Single source file: MGF for msnlib or MSPEC for nist",
+    )
+    inputs.add_argument(
         "--input-directory",
         type=Path,
-        default=Path("/home/nirc/data/spectral_libs/MSnLib"),
+        help="Directory containing *_msn.mgf for msnlib or *.mspec for nist; matching is case-insensitive",
     )
     parser.add_argument(
         "--reference",
         type=Path,
-        default=Path("/home/nirc/data/spectral_libs/iibr_261207/iibr_261207.parquet"),
+        required=True,
+        help="Prepared spectral-library Parquet with MS2 spectra, identities, ions, energies and source provenance",
     )
-    parser.add_argument("--output-directory", type=Path, required=True)
-    parser.add_argument("--mass-tolerance-ppm", type=float, default=5.0)
-    parser.add_argument("--similarity-threshold", type=float, default=0.8)
-    parser.add_argument("--energy-tolerance-nce", type=float, default=5.0)
-    parser.add_argument("--maximum-pairs-per-chunk", type=int, default=100_000)
+    parser.add_argument(
+        "--output-directory",
+        type=Path,
+        required=True,
+        help="New or empty directory for diagnostics and summaries",
+    )
+    parser.add_argument(
+        "--structures",
+        type=Path,
+        action="append",
+        default=[],
+        help="Parent structure Parquet; repeat as needed, required for nist. Columns: InChIKey or inchikey and SMILES, smiles or CanonicalSMILES",
+    )
+    parser.add_argument(
+        "--exclude-basename",
+        action="append",
+        default=[],
+        help="Additional reference source basename to exclude; repeat as needed",
+    )
+    parser.add_argument(
+        "--mass-tolerance-ppm",
+        type=float,
+        default=5.0,
+        help="Mass tolerance in ppm (default: 5); mass decomposition uses a 200 m/z floor, giving 0.001 Da below 200 at 5 ppm",
+    )
+    parser.add_argument(
+        "--similarity-threshold",
+        type=float,
+        default=0.8,
+        help="Minimum dot-product score for a good match (default: 0.8)",
+    )
+    parser.add_argument(
+        "--energy-tolerance-nce",
+        type=float,
+        default=5.0,
+        help="Maximum NCE difference for comparable poor evidence (default: 5)",
+    )
+    parser.add_argument(
+        "--maximum-pairs-per-chunk",
+        type=int,
+        default=100_000,
+        help="Maximum query/reference spectrum pairs per scoring chunk (default: 100000)",
+    )
     return Configuration(**vars(parser.parse_args()))
 
 
-def write_usable_spectra(
-    recovered_files: list[Path],
-    reference: Path,
-    excluded_basenames: list[str],
-    output: Path,
-) -> None:
-    reference_keys = (
-        pl.scan_parquet(reference)
-        .filter(
-            (pl.col("mslevel") == 2)
-            & pl.col("source_file").is_not_null()
-            & ~pl.col("source_file")
-            .str.replace_all(r"\\", "/")
-            .str.split("/")
-            .list.last()
-            .is_in(excluded_basenames)
+def check_mgf_reader() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "reader-check.mgf"
+        path.write_text(
+            "BEGIN IONS\nTITLE=reader-check\nPEPMASS=300\nMSLEVEL=3\n100.0 10\n150.0 20\nEND IONS\n"
         )
-        .select(pl.col("base_inchikey").drop_nulls().unique())
-        .collect()
-        .get_column("base_inchikey")
-    )
-    (
-        pl.scan_parquet(recovered_files)
-        .filter(pl.col("has_fragment_peaks") & ~pl.col("spectrum_mismatch"))
-        .with_columns(
-            pl.col("base_inchikey")
-            .is_in(reference_keys.implode())
-            .alias("has_external_ms2_any_ion")
-        )
-        .sort("input_file", "row_id")
-        .sink_parquet(output)
-    )
+        frame = parse_mgf(path, includes_MSn=True).collect()
+        if len(frame) != 1 or frame.get_column("raw_spectrum_mz")[0].to_list() != [
+            100.0,
+            150.0,
+        ]:
+            raise RuntimeError(
+                "Installed hrms_utils MGF reader loses peaks; install a build with the corrected native reader"
+            )
 
 
 def main() -> None:
     configuration = arguments()
-    if not configuration.reference.is_file():
-        raise FileNotFoundError(configuration.reference)
-    if not configuration.input_directory.is_dir():
-        raise FileNotFoundError(configuration.input_directory)
+    for path in [configuration.reference, *configuration.structures]:
+        if not path.is_file():
+            raise FileNotFoundError(path)
+    if configuration.source == "nist" and not configuration.structures:
+        raise ValueError("NIST input requires at least one --structures parquet")
     if (
         configuration.mass_tolerance_ppm <= 0
         or not 0 <= configuration.similarity_threshold <= 1
@@ -93,79 +130,104 @@ def main() -> None:
         or configuration.maximum_pairs_per_chunk <= 0
     ):
         raise ValueError("Invalid tolerance, similarity threshold or pair budget")
-    all_inputs = sorted(configuration.input_directory.glob("*_msn.mgf"))
-    if not all_inputs:
-        raise FileNotFoundError(
-            f"No *_msn.mgf files in {configuration.input_directory}"
+    if configuration.input_file:
+        files = [configuration.input_file]
+    else:
+        directory = configuration.input_directory
+        if directory is None or not directory.is_dir():
+            raise FileNotFoundError(directory)
+        files = sorted(
+            path
+            for path in directory.iterdir()
+            if path.is_file()
+            and (
+                path.name.lower().endswith("_msn.mgf")
+                if configuration.source == "msnlib"
+                else path.suffix.lower() == ".mspec"
+            )
         )
-    files = [configuration.input_file] if configuration.input_file else all_inputs
+    if not files:
+        raise FileNotFoundError("No matching input files")
     for path in files:
         if not path.is_file():
             raise FileNotFoundError(path)
-    configuration.output_directory.mkdir(parents=True, exist_ok=True)
+    stems = [path.stem.lower() for path in files]
+    if len(set(stems)) != len(stems):
+        raise ValueError("Input file names would collide in output")
+    output = configuration.output_directory
+    if output.exists() and any(output.iterdir()):
+        raise FileExistsError(f"Output directory is not empty: {output}")
+    if configuration.source == "msnlib":
+        check_mgf_reader()
+    output.mkdir(parents=True, exist_ok=True)
+    exclusions = configuration.exclude_basename + [path.name for path in files]
     settings = {
-        key: str(value) if isinstance(value, Path) else value
+        key: str(value)
+        if isinstance(value, Path)
+        else [str(item) for item in value]
+        if isinstance(value, list)
+        else value
         for key, value in asdict(configuration).items()
     }
     settings.update(
         {
-            "identity_matching": "base InChIKey connectivity; stereochemistry is not distinguished",
-            "stereochemistry_handling": "Recovered smiles uses the MS-ready structure when available; component_smiles is a representative of grouped candidates and its stereochemistry is not established",
-            "query_energy_assumption": "MSnLib final HCD energy interpreted as NCE",
-            "reference_energy_provenance": "NIST-specific dual-value corroboration; library otherwise reports or estimates NCE",
-            "structure_coverage": "neutral single-bridge cuts and one preceding-isolation bounded second bridge cut",
+            "excluded_basenames": exclusions,
+            "identity_matching": "NIST parents use exact full InChIKey; MSnLib parents use input SMILES. Recovered fragments are grouped by connectivity, which does not distinguish stereochemistry.",
+            "stereochemistry_handling": "Recovered SMILES uses the MS-ready structure when available; component SMILES is a representative of grouped candidates and its stereochemistry is not established.",
+            "structure_coverage": "single bridge cuts and bounded second bridge cuts",
+            "energy_policy": (
+                "NIST final NCE is retained when explicit; earlier stages are unknown. Negative evidence is unresolved without independent comparable method and energy; good scores remain decisive."
+                if configuration.source == "nist"
+                else "MSnLib final HCD energy is interpreted as NCE. Poor evidence requires comparable HCD/Orbitrap reference energy; good scores remain decisive."
+            ),
         }
     )
-    (configuration.output_directory / "settings.json").write_text(
-        json.dumps(settings, indent=2) + "\n"
+    (output / "settings.json").write_text(json.dumps(settings, indent=2) + "\n")
+    frames = (
+        [(path, read_input(path, configuration.source)) for path in files]
+        if configuration.source == "nist"
+        else []
     )
-    compare_configuration = ComparisonConfiguration(
+    if configuration.source == "nist":
+        keys = pl.concat(
+            [frame.select("parent_inchikey") for _, frame in frames]
+        ).get_column("parent_inchikey")
+        parents = resolve_parents(keys, configuration.structures)
+        parents.write_parquet(output / "parent_mapping.parquet")
+        frames = [
+            (
+                path,
+                frame.drop("smiles")
+                .join(parents, on="parent_inchikey", how="left")
+                .with_columns(pl.col("parent_resolution").fill_null("missing")),
+            )
+            for path, frame in frames
+        ]
+    comparison = ComparisonConfiguration(
         configuration.mass_tolerance_ppm,
         configuration.similarity_threshold,
         configuration.energy_tolerance_nce,
         configuration.maximum_pairs_per_chunk,
     )
     recovered_files: list[Path] = []
-    excluded_basenames = [
-        item.name for item in configuration.input_directory.glob("*.mgf")
-    ] + [path.name for path in files]
-    for path in files:
-        print(f"Processing {path}", flush=True)
-        frame = (
-            parse_mgf(path, includes_MSn=True)
-            .with_row_index("row_id")
-            .filter(
-                (pl.col("mslevel") >= 3)
-                & ~pl.col("spectype")
-                .fill_null("")
-                .str.to_uppercase()
-                .str.contains("PSEUDO_MS2")
-            )
-            .collect()
-        )
-        required = {
-            "smiles",
-            "mslevel",
-            "precursor_type",
-            "ion_mode",
-            "charge",
-            "msn_precursor_mzs",
-            "msn_collision_energies",
-            "msn_fragmentation_methods",
-            "raw_spectrum_mz",
-            "raw_spectrum_intensity",
-            "instrument_type",
-        }
-        missing = required - set(frame.columns)
-        if missing:
-            raise ValueError(f"Input is missing required columns: {sorted(missing)}")
+    terminal_counts: list[dict[str, object]] = []
+    iterable = (
+        frames
+        if configuration.source == "nist"
+        else ((path, read_input(path, configuration.source)) for path in files)
+    )
+    for path, frame in iterable:
+        print(f"Processing {path}: {len(frame)} MS3+ spectra", flush=True)
+        if frame.is_empty():
+            continue
         spectra, candidates = recover(frame, configuration.mass_tolerance_ppm)
         evidence = compare(
             spectra,
             candidates,
             configuration.reference,
-            excluded_basenames,
-            compare_configuration,
+            exclusions,
+            comparison,
+            configuration.source,
         )
         candidates = candidates.join(
             evidence.drop("structure_base_inchikey", "mode"),
@@ -178,7 +240,6 @@ def main() -> None:
         spectra = (
             spectra.join(flags, on="row_id", how="left")
             .with_columns(
-                pl.lit(path.name).alias("input_file"),
                 pl.col("mslevel").alias("original_mslevel"),
                 pl.lit(2).alias("recovered_mslevel"),
                 (
@@ -188,10 +249,34 @@ def main() -> None:
             )
             .drop("candidate_mismatch_any")
         )
-        output = configuration.output_directory / path.stem
-        output.mkdir(exist_ok=True)
-        spectra.write_parquet(output / "spectra.parquet")
-        candidates.write_parquet(output / "candidates.parquet")
+        file_output = output / path.stem
+        file_output.mkdir()
+        spectra.write_parquet(file_output / "spectra.parquet")
+        terminal_counts.extend(
+            spectra.group_by("recovery_status")
+            .len()
+            .with_columns(pl.lit(path.name).alias("input_file"))
+            .to_dicts()
+        )
+        candidates.write_parquet(file_output / "candidates.parquet")
+        extra_columns = [
+            column
+            for column in [
+                "parent_inchikey",
+                "parent_resolution",
+                "structure_sources",
+                "parent_candidates",
+                "nist_id",
+                "db_id",
+                "raw_precursor_type",
+                "msn_pathway",
+                "collision_energy_raw",
+                "instrument",
+                "instrument_type",
+                "raw_charge",
+            ]
+            if column in spectra.columns
+        ]
         recovered = (
             spectra.filter(pl.col("recovery_status") == "unique")
             .select(
@@ -200,7 +285,7 @@ def main() -> None:
                 "original_mslevel",
                 pl.col("name").alias("parent_name"),
                 pl.col("smiles").alias("parent_smiles"),
-                pl.col("precursor_type"),
+                "precursor_type",
                 pl.col("mode").alias("ion_mode"),
                 "charge",
                 "usi",
@@ -213,6 +298,7 @@ def main() -> None:
                 "raw_spectrum_mz",
                 "raw_spectrum_intensity",
                 "spectrum_mismatch",
+                *extra_columns,
             )
             .join(candidates.drop("input_file"), on="row_id")
             .rename(
@@ -228,7 +314,7 @@ def main() -> None:
                 ),
             )
         )
-        usable_peaks = (
+        usable = (
             clean_peaks(
                 recovered.select(
                     "row_id",
@@ -241,22 +327,34 @@ def main() -> None:
             .select("row_id")
             .with_columns(pl.lit(True).alias("has_fragment_peaks"))
         )
-        recovered = recovered.join(usable_peaks, on="row_id", how="left").with_columns(
+        recovered = recovered.join(usable, on="row_id", how="left").with_columns(
             pl.col("has_fragment_peaks").fill_null(False)
         )
-        recovered_path = output / "recovered_ms2.parquet"
+        recovered_path = file_output / "recovered_ms2.parquet"
         recovered.write_parquet(recovered_path)
         recovered_files.append(recovered_path)
+        summarize(
+            [recovered_path],
+            configuration.reference,
+            exclusions,
+            configuration.source,
+            file_output,
+        )
         print(
-            f"  {len(spectra)} spectra; {len(candidates)} hypotheses; {spectra.get_column('spectrum_mismatch').sum()} flagged",
+            f"  {len(candidates)} hypotheses; {spectra.get_column('spectrum_mismatch').sum()} flagged",
             flush=True,
         )
-
-    write_usable_spectra(
+    if not recovered_files:
+        raise ValueError("No MS3+ spectra found in the selected input")
+    (output / "recovery_counts.json").write_text(
+        json.dumps(terminal_counts, indent=2) + "\n"
+    )
+    summarize(
         recovered_files,
         configuration.reference,
-        excluded_basenames,
-        configuration.output_directory / "usable_unflagged.parquet",
+        exclusions,
+        configuration.source,
+        output,
     )
 
 

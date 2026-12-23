@@ -7,7 +7,32 @@ from pathlib import Path
 
 import polars as pl
 import hrms_utils.hrms_core  # noqa: F401 - registers expression namespace
-from experiments.source_fragment_recovery.compare_library import plan_exact_pair_chunks
+
+
+def plan_exact_pair_chunks(
+    group_counts: pl.DataFrame, maximum_pairs: int
+) -> pl.DataFrame:
+    records: list[dict[str, object]] = []
+    for group in group_counts.to_dicts():
+        query_count = group["query_count"]
+        reference_count = group["reference_count"]
+        reference_block = min(reference_count, maximum_pairs)
+        query_block = max(1, maximum_pairs // reference_block)
+        for query_offset in range(0, query_count, query_block):
+            for reference_offset in range(0, reference_count, reference_block):
+                records.append(
+                    {
+                        "structure_base_inchikey": group["structure_base_inchikey"],
+                        "mode": group["mode"],
+                        "query_offset": query_offset,
+                        "query_length": min(query_block, query_count - query_offset),
+                        "reference_offset": reference_offset,
+                        "reference_length": min(
+                            reference_block, reference_count - reference_offset
+                        ),
+                    }
+                )
+    return pl.DataFrame(records)
 
 
 @dataclass(frozen=True)
@@ -69,6 +94,29 @@ def clean_peaks(frame: pl.DataFrame, identifier: str) -> pl.DataFrame:
     )
 
 
+def reference_source_allowed(excluded_basenames: list[str], source: str) -> pl.Expr:
+    basename = (
+        pl.col("source_file")
+        .str.replace_all(r"\\", "/")
+        .str.split("/")
+        .list.last()
+        .str.to_lowercase()
+    )
+    excluded = [item.lower() for item in excluded_basenames]
+    allowed = (
+        pl.col("source_file").is_not_null()
+        & (basename.str.strip_chars().str.len_chars() > 0)
+        & ~basename.is_in(excluded)
+        & ~basename.str.contains(r"pseudo")
+        & ~basename.str.contains(r"_(?:pos|neg)_ms[2n][.]mgf$")
+    )
+    if source == "nist":
+        allowed = allowed & ~basename.str.contains(
+            r"^(?:nist_hr_msms2_[0-9]+|hr_msms_[0-9]+)[.]mspec$"
+        )
+    return allowed
+
+
 def reference_eligibility() -> pl.Expr:
     nce = pl.col("collision_energy_NCE")
     ev = pl.col("collision_energy_ev")
@@ -128,6 +176,7 @@ def compare(
     reference_path: Path,
     excluded_basenames: list[str],
     configuration: ComparisonConfiguration,
+    source: str,
 ) -> pl.DataFrame:
     queries = candidates.join(
         spectra.select(
@@ -213,11 +262,7 @@ def compare(
             (pl.col("mslevel") == 2)
             & pl.col("base_inchikey").is_in(keys)
             & pl.col("source_file").is_not_null()
-            & ~pl.col("source_file")
-            .str.replace_all(r"\\", "/")
-            .str.split("/")
-            .list.last()
-            .is_in(excluded_basenames)
+            & reference_source_allowed(excluded_basenames, source)
         )
         .select(needed + ["reference_id"])
         .collect()

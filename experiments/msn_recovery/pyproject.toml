@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "msn-recovery"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = ["hrms_utils>=0.11.0", "polars>=2.2,<3"]
+
+[project.scripts]
+msn-recovery = "msn_recovery.__main__:main"
+
+[tool.setuptools]
+packages = ["msn_recovery"]
+package-dir = {msn_recovery = "."}
