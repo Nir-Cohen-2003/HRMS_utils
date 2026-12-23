@@ -4,7 +4,10 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import polars as pl
-from .comparison import reference_source_allowed
+from .comparison import (
+    reference_quality,
+    clean_peaks,
+)
 
 
 def aggregate_structures(
@@ -69,51 +72,33 @@ def summarize(
             pl.lit(None, dtype=pl.Boolean).alias("has_external_ms2_any_ion")
         )
     else:
-        keys = []
-        for group in (
-            recovered.select("input_file", "source_family").unique().to_dicts()
-        ):
-            input_file = group["input_file"]
-            allowed = exclusions + ([Path(input_file).name] if input_file else [])
-            reference_scan = pl.scan_parquet(reference)
-            has_spectype = "spectype" in reference_scan.collect_schema().names()
-            matches = (
-                reference_scan.filter(
-                    (pl.col("mslevel") == 2)
-                    & reference_source_allowed(
-                        allowed, group["source_family"], has_spectype
-                    )
-                )
-                .select(pl.col("base_inchikey").drop_nulls().unique())
-                .collect()
-                .with_columns(
-                    pl.lit(input_file, dtype=pl.String).alias("input_file"),
-                    pl.lit(group["source_family"]).alias("source_family"),
-                    pl.lit(True).alias("has_external_ms2_any_ion"),
-                )
+        reference_scan = pl.scan_parquet(reference).with_row_index("reference_id")
+        schema = reference_scan.collect_schema()
+        recovered_keys = (
+            recovered.get_column("base_inchikey").drop_nulls().unique().to_list()
+        )
+        references = (
+            reference_scan.filter(
+                reference_quality(schema, exclusions, source)
+                & pl.col("base_inchikey").is_in(recovered_keys)
             )
-            keys.append(matches)
-        if not keys:
-            keys.append(
-                pl.DataFrame(
-                    schema={
-                        "base_inchikey": pl.String,
-                        "input_file": pl.String,
-                        "source_family": pl.String,
-                        "has_external_ms2_any_ion": pl.Boolean,
-                    }
-                )
+            .select(
+                "reference_id",
+                "base_inchikey",
+                "precursor_mz",
+                "raw_spectrum_mz",
+                "raw_spectrum_intensity",
             )
-        recovered = recovered.join(
-            pl.concat(keys),
-            on=["base_inchikey", "input_file", "source_family"],
-            how="left",
-            nulls_equal=True,
-        ).with_columns(
-            pl.when(pl.col("source_family") == "unknown")
-            .then(pl.lit(None, dtype=pl.Boolean))
-            .otherwise(pl.col("has_external_ms2_any_ion").fill_null(False))
-            .alias("has_external_ms2_any_ion")
+            .collect()
+        )
+        references = clean_peaks(references, "reference_id")
+        keys = references.select(
+            pl.col("base_inchikey").drop_nulls().unique()
+        ).with_columns(pl.lit(True).alias("has_external_ms2_any_ion"))
+        recovered = (
+            recovered.drop("has_external_ms2_any_ion", strict=False)
+            .join(keys, on="base_inchikey", how="left")
+            .with_columns(pl.col("has_external_ms2_any_ion").fill_null(False))
         )
     if (
         len(recovered_files) != 1

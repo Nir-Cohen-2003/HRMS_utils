@@ -1,4 +1,4 @@
-"""Independent, conservative spectral comparison at connectivity level."""
+"""Spectral comparison against authentic MS2 at connectivity level."""
 
 from __future__ import annotations
 
@@ -104,60 +104,109 @@ def reference_source_allowed(
         .list.last()
         .str.to_lowercase()
     )
-    excluded = [item.lower() for item in excluded_basenames]
     allowed = (
         pl.col("source_file").is_not_null()
         & (basename.str.strip_chars().str.len_chars() > 0)
-        & ~basename.is_in(excluded)
-        & ~basename.str.contains(r"pseudo")
-        & ~basename.str.contains(r"_(?:pos|neg)_ms2[.]mgf$")
+        & ~basename.is_in([item.lower() for item in excluded_basenames])
+        & ~basename.str.contains("pseudo")
     )
-    if has_spectype:
-        spectrum_type = (
-            pl.col("spectype").fill_null("").str.strip_chars().str.to_uppercase()
-        )
-        allowed = allowed & ~spectrum_type.str.contains("PSEUDO_MS2")
-        genuine_msn = spectrum_type.is_in(
-            ["SINGLE_SCAN", "SINGLE_BEST_SCAN", "SAME_ENERGY", "ALL_ENERGIES"]
-        )
-    else:
-        genuine_msn = pl.lit(False)
-    msn_source = basename.str.contains(r"_(?:pos|neg)_msn[.]mgf$")
-    allowed = allowed & (~msn_source | (genuine_msn & pl.lit(source == "nist")))
-    if source == "unknown":
-        return pl.lit(False)
-    if source == "nist":
-        allowed = allowed & ~basename.str.contains(
-            r"^(?:nist_hr_msms2_[0-9]+|hr_msms_[0-9]+)[.](?:mspec|msp)$"
+    spectrum_type = (
+        pl.col("spectype").fill_null("").str.strip_chars().str.to_uppercase()
+        if has_spectype
+        else pl.lit("")
+    )
+    genuine = spectrum_type.is_in(
+        ["SINGLE_SCAN", "SINGLE_BEST_SCAN", "SAME_ENERGY", "ALL_ENERGIES"]
+    )
+    return (
+        allowed
+        & ~spectrum_type.str.contains("PSEUDO|UNKNOWN_MSN_EXPORT")
+        & (~basename.str.contains(r"_(?:pos|neg)_(?:msn|ms2)[.]mgf$") | genuine)
+    )
+
+
+def reference_quality(schema: pl.Schema, exclusions: list[str], source: str) -> pl.Expr:
+    names = schema.names()
+    allowed = (pl.col("mslevel") == 2) & reference_source_allowed(
+        exclusions, source, "spectype" in names
+    )
+    if "is_recovered_ms2" in names:
+        allowed &= pl.col("is_recovered_ms2") == False  # noqa: E712
+    if "original_mslevel" in names:
+        allowed &= pl.col("original_mslevel").is_null()
+    if "explained_intensity" in names:
+        allowed &= pl.col("explained_intensity").is_finite() & (
+            pl.col("explained_intensity") >= 0.8
         )
     return allowed
+
+
+def explicit_nce(column: str) -> pl.Expr:
+    raw = pl.col(column).fill_null("").str.to_uppercase()
+    pattern = r"^\s*NCE\s*[=:]\s*([0-9]+(?:\.[0-9]+)?)\s*%?\s*(?:[0-9]+(?:\.[0-9]+)?\s*EV)?\s*$"
+    return raw.str.extract(pattern, 1).cast(pl.Float64, strict=False)
+
+
+def msnlib_single_nce(source_column: str, orbitrap: pl.Expr) -> pl.Expr:
+    return (
+        pl.when(
+            pl.col(source_column)
+            .fill_null("")
+            .str.to_lowercase()
+            .str.contains(r"_(?:pos|neg)_(?:msn|ms2)[.]mgf$")
+            & pl.col("spectype")
+            .fill_null("")
+            .str.to_uppercase()
+            .is_in(["SINGLE_SCAN", "SINGLE_BEST_SCAN", "SAME_ENERGY"])
+            & orbitrap
+        )
+        .then(
+            pl.col("collision_energy_raw")
+            .str.strip_chars()
+            .str.extract(r"^\[?\s*([0-9]+(?:\.[0-9]+)?)\s*\]?$", 1)
+            .cast(pl.Float64, strict=False)
+        )
+        .otherwise(None)
+    )
 
 
 def reference_eligibility() -> pl.Expr:
     nce = pl.col("collision_energy_NCE")
     ev = pl.col("collision_energy_ev")
     mz = pl.col("precursor_mz_right")
-    return (
-        (pl.col("instrument_type").str.to_uppercase() == "HCD")
-        & pl.col("is_orbitrap").fill_null(False)
-        & pl.col("source_basename").str.contains(
-            r"^(NIST_hr_msms2_[1-5]|hr_msms_[1-6])[.]MSPEC$"
+    explicit = explicit_nce("collision_energy_raw_right")
+    reliable = (
+        explicit.is_not_null()
+        | pl.col("msnlib_reference_nce").is_not_null()
+        | (
+            nce.is_finite()
+            & (nce > 0)
+            & ev.is_finite()
+            & (ev > 0)
+            & mz.is_finite()
+            & (mz > 0)
+            & (
+                (nce - (ev * 500 / mz).abs()).abs()
+                > 1e-8 * pl.max_horizontal(pl.lit(1.0), nce)
+            )
         )
-        & (
+    )
+    return (
+        (
             pl.col("collision_energy_list").is_null()
-            | (pl.col("collision_energy_list").list.len() == 0)
+            | (pl.col("collision_energy_list").list.len() <= 1)
         )
         & ~pl.col("multiple_collision_energies").fill_null(False)
-        & nce.is_finite()
-        & (nce > 0)
-        & ev.is_finite()
-        & (ev > 0)
-        & mz.is_finite()
-        & (mz > 0)
+        & reliable
         & (
-            (nce - (ev * 500 / mz).abs()).abs()
-            > 1e-8 * pl.max_horizontal(pl.lit(1.0), nce)
+            ~pl.col("collision_energy_raw_right")
+            .fill_null("")
+            .str.to_uppercase()
+            .str.contains("NCE")
+            | explicit.is_not_null()
         )
+        & (pl.col("reference_nce") > 0)
+        & (pl.col("query_method") == pl.col("reference_method"))
     ).fill_null(False)
 
 
@@ -175,8 +224,6 @@ def comparison_status(
         .then(pl.lit("unscorable"))
         .when(pl.col("comparable_count") == 0)
         .then(pl.lit("no_comparable_energy"))
-        .when(pl.col("mgf_reference_count") > 0)
-        .then(pl.lit("unresolved_mgf_reference"))
         .otherwise(pl.lit("comparable_poor_match"))
         .alias("comparison_status")
     ).with_columns(
@@ -194,6 +241,18 @@ def compare(
     configuration: ComparisonConfiguration,
     source: str,
 ) -> pl.DataFrame:
+    query_optional = [
+        column
+        for column in [
+            "original_mslevel",
+            "mslevel",
+            "collision_energy_raw",
+            "spectype",
+            "input_file",
+            "fragmentation_method",
+        ]
+        if column in spectra.columns
+    ]
     queries = candidates.join(
         spectra.select(
             "row_id",
@@ -206,48 +265,135 @@ def compare(
             "msn_fragmentation_methods",
             "msn_collision_energies",
             "msn_precursor_mzs",
+            *query_optional,
         ),
         on="row_id",
     ).rename(
         {"isolated_mz": "precursor_mz", "instrument_type": "query_instrument_type"}
     )
-    queries = queries.with_columns(
-        (
-            (pl.col("final_energies").list.len() == 1)
-            & (pl.col("msn_collision_energies").list.len() > 0)
-            & pl.col("msn_collision_energies")
-            .list.eval(pl.element().list.len().is_not_null())
-            .list.all()
-            .fill_null(False)
-            & pl.col("msn_collision_energies")
-            .list.eval(pl.element().list.len())
-            .list.min()
-            .eq(pl.col("msn_precursor_mzs").list.len())
-            & pl.col("msn_collision_energies")
-            .list.eval(pl.element().list.len())
-            .list.max()
-            .eq(pl.col("msn_precursor_mzs").list.len())
-            & pl.col("msn_collision_energies")
-            .list.eval(pl.element().list.last().is_not_null())
-            .list.all()
-            .fill_null(False)
-            & pl.col("final_energies").list.first().is_finite()
-            & (pl.col("final_energies").list.first() > 0)
-            & pl.col("query_instrument_type")
-            .str.to_uppercase()
-            .str.contains("ORBITRAP")
-            & (
-                pl.col("msn_fragmentation_methods").list.len()
-                == pl.col("msn_precursor_mzs").list.len()
-            )
-            & (
-                pl.col("msn_fragmentation_methods").list.last().str.to_uppercase()
-                == "HCD"
+    for column in [
+        "collision_energy_raw",
+        "spectype",
+        "input_file",
+        "fragmentation_method",
+    ]:
+        if column not in queries.columns:
+            queries = queries.with_columns(pl.lit(None, dtype=pl.String).alias(column))
+    level = (
+        pl.coalesce("original_mslevel", "mslevel")
+        if "original_mslevel" in queries.columns and "mslevel" in queries.columns
+        else pl.col(
+            "original_mslevel" if "original_mslevel" in queries.columns else "mslevel"
+        )
+    )
+    query_type = pl.col("query_instrument_type").fill_null("").str.to_uppercase()
+    query_method = (
+        pl.when(query_type.str.contains("IT-FT|ION TRAP"))
+        .then(pl.lit("IT-FT"))
+        .when(
+            (
+                query_type.str.contains("HCD")
+                | (
+                    (
+                        pl.col("fragmentation_method").fill_null("").str.to_uppercase()
+                        == "HCD"
+                    )
+                    & query_type.str.contains("ORBITRAP")
+                )
+                | (
+                    (
+                        (level >= 3)
+                        | pl.col("input_file")
+                        .fill_null("")
+                        .str.to_lowercase()
+                        .str.contains(r"_(?:pos|neg)_(?:msn|ms2)[.]mgf$")
+                    )
+                    & query_type.str.contains("ORBITRAP")
+                    & (
+                        pl.col("msn_fragmentation_methods")
+                        .list.last()
+                        .str.to_uppercase()
+                        == "HCD"
+                    )
+                )
             )
         )
-        .fill_null(False)
-        .alias("query_energy_eligible"),
-        pl.col("final_energies").list.first().alias("query_nce"),
+        .then(pl.lit("HCD"))
+        .otherwise(None)
+    )
+    queries = queries.with_columns(
+        query_method.alias("query_method"),
+        pl.coalesce(
+            explicit_nce("collision_energy_raw"),
+            msnlib_single_nce(
+                "input_file",
+                query_type.str.contains("ORBITRAP")
+                & (
+                    (
+                        pl.col("fragmentation_method").fill_null("").str.to_uppercase()
+                        == "HCD"
+                    )
+                    | (
+                        pl.col("msn_fragmentation_methods")
+                        .list.last()
+                        .str.to_uppercase()
+                        == "HCD"
+                    )
+                ),
+            ),
+        ).alias("explicit_query_nce"),
+    )
+    queries = queries.with_columns(
+        (
+            (
+                (level >= 3)
+                & (
+                    (pl.col("final_energies").list.len() == 1)
+                    & (pl.col("msn_collision_energies").list.len() > 0)
+                    & pl.col("msn_collision_energies")
+                    .list.eval(pl.element().list.len().is_not_null())
+                    .list.all()
+                    .fill_null(False)
+                    & pl.col("msn_collision_energies")
+                    .list.eval(pl.element().list.len())
+                    .list.min()
+                    .eq(pl.col("msn_precursor_mzs").list.len())
+                    & pl.col("msn_collision_energies")
+                    .list.eval(pl.element().list.len())
+                    .list.max()
+                    .eq(pl.col("msn_precursor_mzs").list.len())
+                    & pl.col("msn_collision_energies")
+                    .list.eval(pl.element().list.last().is_not_null())
+                    .list.all()
+                    .fill_null(False)
+                    & pl.col("final_energies").list.first().is_finite()
+                    & (pl.col("final_energies").list.first() > 0)
+                    & pl.col("query_instrument_type")
+                    .str.to_uppercase()
+                    .str.contains("ORBITRAP")
+                    & (
+                        pl.col("msn_fragmentation_methods").list.len()
+                        == pl.col("msn_precursor_mzs").list.len()
+                    )
+                    & (
+                        pl.col("msn_fragmentation_methods")
+                        .list.last()
+                        .str.to_uppercase()
+                        == "HCD"
+                    )
+                ).fill_null(False)
+            )
+            | (
+                (level == 2)
+                & pl.col("query_method").is_not_null()
+                & pl.col("explicit_query_nce").is_finite()
+                & (pl.col("explicit_query_nce") > 0)
+            )
+        ).alias("query_energy_eligible"),
+        pl.when(level == 2)
+        .then(pl.col("explicit_query_nce"))
+        .otherwise(pl.col("final_energies").list.first())
+        .alias("query_nce"),
     )
     keys = queries.get_column("structure_base_inchikey").drop_nulls().unique().to_list()
     reference_schema = pl.scan_parquet(reference_path).collect_schema()
@@ -274,18 +420,63 @@ def compare(
     reference_scan = pl.scan_parquet(reference_path).with_row_index("reference_id")
     references = (
         reference_scan.filter(
-            (pl.col("mslevel") == 2)
+            reference_quality(reference_schema, excluded_basenames, source)
             & pl.col("base_inchikey").is_in(keys)
-            & pl.col("source_file").is_not_null()
-            & reference_source_allowed(
-                excluded_basenames, source, "spectype" in reference_schema.names()
-            )
         )
-        .select(needed + ["reference_id"])
+        .select(
+            needed
+            + ["reference_id"]
+            + [
+                column
+                for column in [
+                    "collision_energy_raw",
+                    "fragmentation_method",
+                    "spectype",
+                ]
+                if column in reference_schema.names()
+            ]
+        )
         .collect()
     )
+    for column in ["collision_energy_raw", "fragmentation_method", "spectype"]:
+        if column not in references.columns:
+            references = references.with_columns(
+                pl.lit(None, dtype=pl.String).alias(column)
+            )
+    reference_type = pl.col("instrument_type").fill_null("").str.to_uppercase()
+    method = (
+        pl.col("fragmentation_method")
+        .fill_null("")
+        .str.strip_chars()
+        .str.to_uppercase()
+    )
+    msnlib_nce = msnlib_single_nce(
+        "source_file", pl.col("is_orbitrap").fill_null(False)
+    )
+    references = references.with_columns(msnlib_nce.alias("msnlib_reference_nce"))
     references = (
         references.with_columns(
+            pl.coalesce(
+                explicit_nce("collision_energy_raw"),
+                pl.col("msnlib_reference_nce"),
+                pl.col("collision_energy_NCE"),
+            ).alias("reference_nce"),
+            pl.when(method.is_in(["IT-FT", "ION TRAP"]))
+            .then(pl.lit("IT-FT"))
+            .when((method == "HCD") & pl.col("is_orbitrap").fill_null(False))
+            .then(pl.lit("HCD"))
+            .when(method == "")
+            .then(
+                pl.when(reference_type.str.contains("IT-FT|ION TRAP"))
+                .then(pl.lit("IT-FT"))
+                .when(
+                    (reference_type == "HCD") & pl.col("is_orbitrap").fill_null(False)
+                )
+                .then(pl.lit("HCD"))
+                .otherwise(None)
+            )
+            .otherwise(None)
+            .alias("reference_method"),
             pl.col("source_file")
             .str.replace_all(r"\\", "/")
             .str.split("/")
@@ -324,6 +515,7 @@ def compare(
         )
         .rename({"base_inchikey": "structure_base_inchikey"})
     )
+    references = clean_peaks(references, "reference_id")
     group_keys = ["structure_base_inchikey", "mode"]
     counts = references.group_by(group_keys).agg(
         pl.len().alias("reference_count"),
@@ -339,7 +531,7 @@ def compare(
         .with_columns(pl.col("reference_count", "mgf_reference_count").fill_null(0))
     )
     clean_queries = clean_peaks(queries, "candidate_id")
-    clean_references = clean_peaks(references, "reference_id")
+    clean_references = references
     plans = plan_exact_pair_chunks(
         clean_queries.group_by(group_keys)
         .agg(pl.len().alias("query_count"))
@@ -387,7 +579,7 @@ def compare(
                     pl.col("query_energy_eligible")
                     & reference_eligibility()
                     & (
-                        (pl.col("query_nce") - pl.col("collision_energy_NCE")).abs()
+                        (pl.col("query_nce") - pl.col("reference_nce")).abs()
                         <= configuration.energy_tolerance_nce
                     )
                 )
@@ -428,7 +620,7 @@ def compare(
                     )
                     .first()
                     .alias("best_comparable_reference_source"),
-                    pl.col("collision_energy_NCE")
+                    pl.col("reference_nce")
                     .filter(pl.col("comparable"))
                     .sort_by(
                         pl.col("score").filter(pl.col("comparable")), descending=True
@@ -478,8 +670,4 @@ def compare(
         ),
         configuration,
     )
-    if source == "unknown":
-        result = result.with_columns(
-            pl.lit("independence_unverified").alias("comparison_status")
-        )
     return result

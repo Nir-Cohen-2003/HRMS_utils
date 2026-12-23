@@ -1,4 +1,4 @@
-"""Recover MSn fragment hypotheses and compare independent MS2 spectra."""
+"""Recover MSn fragment hypotheses and compare authentic MS2 spectra."""
 
 from __future__ import annotations
 import argparse
@@ -46,7 +46,7 @@ def arguments() -> Configuration:
     parser.add_argument(
         "--reference",
         type=Path,
-        help="Optional prepared independent MS2 reference Parquet",
+        help="Optional prepared authentic MS2 reference Parquet",
     )
     parser.add_argument(
         "--output-directory",
@@ -65,7 +65,7 @@ def arguments() -> Configuration:
         "--exclude-basename",
         action="append",
         default=[],
-        help="Additional reference source basename to exclude",
+        help="Reference source basename to exclude",
     )
     parser.add_argument(
         "--mass-tolerance-ppm",
@@ -199,9 +199,7 @@ def main() -> None:
         spectra, candidates = recover(
             frame, configuration.mass_tolerance_ppm, configuration.two_bond_cleavage
         )
-        exclusions = configuration.exclude_basename + (
-            [Path(input_file).name] if input_file else []
-        )
+        exclusions = configuration.exclude_basename
         if configuration.reference is None:
             evidence = candidates.select(
                 "candidate_id", "structure_base_inchikey"
@@ -304,6 +302,7 @@ def main() -> None:
             )
             .with_columns(
                 pl.lit(2).alias("mslevel"),
+                pl.lit(True).alias("is_recovered_ms2"),
                 pl.coalesce("structure_smiles_msready", "component_smiles").alias(
                     "smiles"
                 ),

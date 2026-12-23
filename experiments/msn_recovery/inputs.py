@@ -41,11 +41,18 @@ def prepare_spectra(spectra: pl.LazyFrame) -> pl.LazyFrame:
         and "parent_inchikey" in names
         and "source_family" in names
     ):
-        return spectra
+        return (
+            spectra
+            if "is_recovered_ms2" in names
+            else spectra.with_columns(
+                pl.lit(None, dtype=pl.Boolean).alias("is_recovered_ms2")
+            )
+        )
     missing = {"mslevel", "raw_spectrum_mz", "raw_spectrum_intensity"} - set(names)
     if missing:
         raise ValueError(f"Spectra missing required columns: {sorted(missing)}")
     optional = {
+        "is_recovered_ms2": pl.Boolean,
         "input_file": pl.String,
         "source_file": pl.String,
         "msn_pathway": pl.String,
@@ -64,6 +71,7 @@ def prepare_spectra(spectra: pl.LazyFrame) -> pl.LazyFrame:
         "molecular_formula": pl.String,
         "instrument": pl.String,
         "instrument_type": pl.String,
+        "fragmentation_method": pl.String,
         "usi": pl.List(pl.String),
         "spectype": pl.String,
         "name": pl.String,
@@ -247,6 +255,7 @@ MAIN_SCHEMA: dict[str, pl.DataType] = {
     "source_file": pl.String,
     "source_row_id": pl.UInt32,
     "mslevel": pl.Int64,
+    "is_recovered_ms2": pl.Boolean,
     "precursor_type": pl.String,
     "precursor_mz": pl.Float64,
     "charge": pl.String,
@@ -358,7 +367,11 @@ def select_recovery_spectra(spectra: pl.LazyFrame) -> pl.LazyFrame:
             & (label != "[M-H]-")
         )
     ).filter(
-        ~pl.col("spectype").fill_null("").str.to_uppercase().str.contains("PSEUDO_MS2")
+        ~pl.col("is_recovered_ms2").fill_null(False)
+        & ~pl.col("spectype")
+        .fill_null("")
+        .str.to_uppercase()
+        .str.contains("PSEUDO|UNKNOWN_MSN_EXPORT")
         & ~(
             (pl.col("mslevel") == 2)
             & pl.col("input_file")
