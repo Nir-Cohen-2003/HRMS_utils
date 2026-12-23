@@ -55,6 +55,24 @@ fn extract(pattern: &str, name: &str) -> Expr {
         .alias(name)
 }
 
+fn is_msn_export_filename(path: &str) -> bool {
+    let filename = std::path::Path::new(path)
+        .file_name()
+        .map(|name| name.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    filename.contains("msnlib")
+        || regex::Regex::new(r"_(?:pos|neg)_(?:msn|ms2)\.mgf$")
+            .unwrap()
+            .is_match(&filename)
+}
+
+fn original_ms2_provenance(level: Expr) -> Expr {
+    when(level.clone().is_null().or(level.eq(lit(2i64))))
+        .then(lit(false))
+        .otherwise(lit(NULL).cast(DataType::Boolean))
+        .alias("is_recovered_ms2")
+}
+
 #[pyfunction]
 fn native_parse_mspec(py: Python<'_>, path: &str) -> PyResult<PyLazyFrame> {
     let contents = read_text(py, path)?;
@@ -142,6 +160,10 @@ fn native_parse_mspec(py: Python<'_>, path: &str) -> PyResult<PyLazyFrame> {
         extract(r"(?i)Instrument_?type: (.+)", "instrument_type"),
         extract(r"(?i)Instrument: (.+)", "instrument"),
         extract(r"(?i)(?:Spectrum_type|MSLEVEL): (?:MS)?(\d+)", "mslevel"),
+        extract(
+            r"(?mi)^[ \t]*(?:SPECTYPE|SPEC_TYPE)[ \t]*:[ \t]*([^\r\n]+)",
+            "spectype",
+        ),
         extract(r"(?i)Collision_gas: (.+)", "collision_gas"),
         extract(
             r"(?mi)^\s*COLLISION_ENERGY:\s*(-?\d+\.?\d*(?:[eE][+-]?\d+)?|nan)",
@@ -323,17 +345,35 @@ fn native_parse_mspec(py: Python<'_>, path: &str) -> PyResult<PyLazyFrame> {
     for name in ["pubchem_cid", "num_explained_peaks"] {
         conversions.push(col(name).str().to_integer(lit(10), None, true));
     }
-    let frame = frame.with_columns(conversions).drop(cols([
-        "raw",
-        "_pepmass",
-        "ion_mode_full",
-        "_ion_mode_short",
-        "_precursor_mz_raw",
-        "_msn_precursor_mzs_raw",
-        "_compound_name",
-        "_name",
-        "_title",
-    ]));
+    let ambiguous_msn_source = col("raw")
+        .str()
+        .contains(lit(r"(?i)(?:SOURCE[ \t]*=[ \t]*MSnLib|FILENAME[ \t]*=[ \t]*[^ \t\r\n]*_ms2\.json|MSn_precursor_mzs)"), true)
+        .or(lit(is_msn_export_filename(path)));
+    let frame = frame
+        .with_columns(conversions)
+        .with_columns([
+            original_ms2_provenance(col("mslevel")),
+            when(
+                col("spectype")
+                    .is_null()
+                    .and(col("mslevel").is_null().or(col("mslevel").eq(lit(2i64))))
+                    .and(ambiguous_msn_source),
+            )
+            .then(lit("UNKNOWN_MSN_EXPORT"))
+            .otherwise(col("spectype"))
+            .alias("spectype"),
+        ])
+        .drop(cols([
+            "raw",
+            "_pepmass",
+            "ion_mode_full",
+            "_ion_mode_short",
+            "_precursor_mz_raw",
+            "_msn_precursor_mzs_raw",
+            "_compound_name",
+            "_name",
+            "_title",
+        ]));
     Ok(PyLazyFrame(frame))
 }
 
@@ -404,9 +444,10 @@ const MGF_KEYS: &[(&str, &str)] = &[
 fn native_parse_mgf(py: Python<'_>, path: &str, includes_msn: bool) -> PyResult<PyLazyFrame> {
     use pyo3::exceptions::PyValueError;
     let contents = read_text(py, path)?;
-    let includes_msn = includes_msn || regex::Regex::new(r"(?mi)^[ \t]*MSn_precursor_mzs[ \t]*=")
-        .unwrap()
-        .is_match(&contents);
+    let includes_msn = includes_msn
+        || regex::Regex::new(r"(?mi)^[ \t]*MSn_precursor_mzs[ \t]*=")
+            .unwrap()
+            .is_match(&contents);
     let entry_pattern = regex::Regex::new(r"(?s)BEGIN IONS(.*?)END IONS").unwrap();
     let entries: Vec<&str> = entry_pattern
         .captures_iter(&contents)
@@ -520,7 +561,38 @@ fn native_parse_mgf(py: Python<'_>, path: &str, includes_msn: bool) -> PyResult<
             .extract_all(lit(r"(?m)^[ \t]*[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?[ \t]+[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?[ \t]*\r?$"))
             .alias("mz_int_pairs"),
     );
-    let frame = frame.with_columns(fields).drop(cols(["entry"]));
+    let frame = frame
+        .with_columns(fields)
+        .with_columns([
+            original_ms2_provenance(
+                col("mslevel")
+                    .str()
+                    .extract(lit(r"(?i)^(?:MS?)?(\d+)$"), 1)
+                    .cast(DataType::Int64),
+            ),
+            when(
+                col("spectype")
+                    .is_null()
+                    .and(
+                        col("mslevel")
+                            .is_null()
+                            .or(col("mslevel").str().contains(lit(r"(?i)^(?:MS?)?2$"), true)),
+                    )
+                    .and(
+                        col("entry")
+                            .str()
+                            .contains(
+                                lit(r"(?i)(?:SOURCE[ \t]*=[ \t]*MSnLib|MSn_precursor_mzs[ \t]*=)"),
+                                true,
+                            )
+                            .or(lit(is_msn_export_filename(path))),
+                    ),
+            )
+            .then(lit("UNKNOWN_MSN_EXPORT"))
+            .otherwise(col("spectype"))
+            .alias("spectype"),
+        ])
+        .drop(cols(["entry"]));
     let lower = col("ion_mode").str().to_lowercase();
     let mut conversions = vec![
         col("spectype").fill_null(lit("SINGLE_BEST_SCAN")),

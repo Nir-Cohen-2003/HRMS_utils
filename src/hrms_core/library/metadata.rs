@@ -7,6 +7,7 @@ const OUTPUT_COLUMNS: &[&str] = &[
     "ionization",
     "ion_mode",
     "mslevel",
+    "is_recovered_ms2",
     "collision_energy_NCE",
     "collision_energy_ev",
     "collision_energy_list",
@@ -66,6 +67,9 @@ const OUTPUT_COLUMNS: &[&str] = &[
 ];
 
 pub fn select_output_columns(mut frame: LazyFrame) -> PolarsResult<LazyFrame> {
+    if !frame.collect_schema()?.contains("is_recovered_ms2") {
+        frame = frame.with_column(lit(NULL).cast(DataType::Boolean).alias("is_recovered_ms2"));
+    }
     let schema = frame.collect_schema()?;
     let mut expressions: Vec<Expr> = OUTPUT_COLUMNS
         .iter()

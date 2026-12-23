@@ -75,7 +75,7 @@ impl Drop for TemporaryPaths {
 }
 
 pub(crate) fn deduplicate_spectra(
-    frame: LazyFrame,
+    mut frame: LazyFrame,
     fragment_tolerance_ppm: f64,
     molecular_ion_tolerance_ppm: f64,
     threshold: f64,
@@ -97,6 +97,11 @@ pub(crate) fn deduplicate_spectra(
             Err(error) => return Err(error.into()),
         }
     }
+    let provenance = if frame.collect_schema()?.contains("is_recovered_ms2") {
+        col("is_recovered_ms2")
+    } else {
+        lit(NULL).cast(DataType::Boolean).alias("is_recovered_ms2")
+    };
     let frame = frame.with_row_index("_dedup_idx", None);
     let base = frame
         .clone()
@@ -115,6 +120,7 @@ pub(crate) fn deduplicate_spectra(
             col("is_orbitrap"),
             col("is_TOF"),
             col("collision_energy_NCE"),
+            provenance,
         ])
         .with_columns([col("precursor_mz")
             .round(0, RoundMode::HalfToEven)
@@ -164,6 +170,30 @@ pub(crate) fn deduplicate_spectra(
                     .not()),
         )
         .with_columns([when(
+            col("is_recovered_ms2")
+                .eq(lit(false))
+                .fill_null(lit(false))
+                .and(
+                    col("is_recovered_ms2_right")
+                        .eq(lit(false))
+                        .fill_null(lit(false))
+                        .not(),
+                ),
+        )
+        .then(col("_dedup_idx_right"))
+        .when(
+            col("is_recovered_ms2_right")
+                .eq(lit(false))
+                .fill_null(lit(false))
+                .and(
+                    col("is_recovered_ms2")
+                        .eq(lit(false))
+                        .fill_null(lit(false))
+                        .not(),
+                ),
+        )
+        .then(col("_dedup_idx"))
+        .when(
             col("collision_energy_NCE")
                 .is_not_null()
                 .and(col("collision_energy_NCE_right").is_null()),
