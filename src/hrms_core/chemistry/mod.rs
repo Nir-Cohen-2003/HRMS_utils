@@ -254,6 +254,7 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(native_msready, module)?)?;
     module.add_class::<PyMsReadyAudit>()?;
     module.add_function(wrap_pyfunction!(native_enumerate_parents, module)?)?;
+    module.add_function(wrap_pyfunction!(native_enumerate_water_losses, module)?)?;
     module.add_function(wrap_pyfunction!(native_cosmolkit_version, module)?)?;
     module.add_function(wrap_pyfunction!(native_structure_identity_lookup, module)?)?;
     module.add_function(wrap_pyfunction!(
@@ -265,6 +266,178 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(native_exact_mass, module)?)?;
     module.add_function(wrap_pyfunction!(native_exact_mass_batch, module)?)?;
     Ok(())
+}
+
+type WaterLossTuple = (String, usize, usize, usize, usize, usize);
+
+#[pyfunction]
+fn native_enumerate_water_losses(inputs: Vec<String>) -> Vec<Vec<WaterLossTuple>> {
+    inputs
+        .par_iter()
+        .map(|smiles| enumerate_water_losses(smiles))
+        .collect()
+}
+
+fn enumerate_water_losses(smiles: &str) -> Vec<WaterLossTuple> {
+    use cosmolkit::{AtomId, AtomSpec, BondId, BondOrder, ChiralTag};
+    if validate_parent_structure(smiles).is_err() {
+        return Vec::new();
+    }
+    let parameters = cosmolkit::SmilesParseParams {
+        remove_hs: false,
+        ..Default::default()
+    };
+    let Ok(molecule) = Molecule::from_smiles_with_params(smiles, &parameters) else {
+        return Vec::new();
+    };
+    if molecule
+        .atoms()
+        .iter()
+        .any(|atom| atom.atomic_number() == 1 || atom.formal_charge() != 0)
+    {
+        return Vec::new();
+    }
+    let Ok(parent) = molecule_properties(&molecule) else {
+        return Vec::new();
+    };
+    let Some(parent_mass) = parent.exact_mass else {
+        return Vec::new();
+    };
+    let mut target = parent.formula_counts;
+    target[0] -= 2;
+    target[3] -= 1;
+    if target[0] < 0 || target[3] < 0 {
+        return Vec::new();
+    }
+    let mut results = Vec::new();
+    for (broken_index, bond) in molecule.bonds().iter().enumerate() {
+        if bond.order() != BondOrder::Single {
+            continue;
+        }
+        for (oxygen, alpha) in [
+            (bond.begin().index(), bond.end().index()),
+            (bond.end().index(), bond.begin().index()),
+        ] {
+            let oxygen_atom = &molecule.atoms()[oxygen];
+            let alpha_atom = &molecule.atoms()[alpha];
+            if oxygen_atom.atomic_number() != 8
+                || oxygen_atom.is_aromatic()
+                || alpha_atom.atomic_number() != 6
+                || alpha_atom.is_aromatic()
+            {
+                continue;
+            }
+            if molecule.bonds().iter().any(|bond| {
+                (bond.begin().index() == alpha || bond.end().index() == alpha)
+                    && bond.order() != BondOrder::Single
+            }) {
+                continue;
+            }
+            let oxygen_view = molecule.atom(AtomId::new(oxygen)).unwrap();
+            if oxygen_view.degree() != 1 || oxygen_view.total_hydrogens().ok() != Some(1) {
+                continue;
+            }
+            'site: for (promoted_index, promoted) in molecule.bonds().iter().enumerate() {
+                if promoted.order() != BondOrder::Single {
+                    continue;
+                }
+                let beta = if promoted.begin().index() == alpha {
+                    promoted.end().index()
+                } else if promoted.end().index() == alpha {
+                    promoted.begin().index()
+                } else {
+                    continue;
+                };
+                let beta_atom = &molecule.atoms()[beta];
+                if beta_atom.atomic_number() != 6
+                    || beta_atom.is_aromatic()
+                    || molecule
+                        .atom(AtomId::new(beta))
+                        .unwrap()
+                        .total_hydrogens()
+                        .unwrap_or(0)
+                        < 1
+                {
+                    continue;
+                }
+                if molecule.bonds().iter().any(|bond| {
+                    (bond.begin().index() == beta || bond.end().index() == beta)
+                        && bond.order() != BondOrder::Single
+                }) {
+                    continue;
+                }
+                let mut edited = molecule.clone();
+                for index in [alpha, beta] {
+                    let atom = &edited.atoms()[index];
+                    let hydrogen_count = atom.explicit_hydrogens();
+                    let removed_hydrogen = index == beta && hydrogen_count > 0;
+                    let mut replacement = AtomSpec::new(atom.element())
+                        .with_formal_charge(atom.formal_charge())
+                        .with_explicit_hydrogens(hydrogen_count - u8::from(removed_hydrogen))
+                        .with_chiral_tag(ChiralTag::Unspecified)
+                        .with_aromatic(atom.is_aromatic())
+                        .with_no_implicit(atom.no_implicit())
+                        .with_hybridization(atom.hybridization());
+                    if let Some(map) = atom.atom_map() {
+                        replacement = replacement.with_atom_map(map);
+                    }
+                    let Ok(next) =
+                        edited.with_atom_replaced(AtomId::new(index), &replacement, true)
+                    else {
+                        continue 'site;
+                    };
+                    edited = next;
+                }
+                let mut builder = edited.to_builder();
+                if builder
+                    .set_bond_order(BondId::new(promoted_index), BondOrder::Double)
+                    .is_err()
+                {
+                    continue;
+                }
+                let Ok(edited) = builder
+                    .build()
+                    .and_then(|value| value.without_atom(AtomId::new(oxygen)))
+                else {
+                    continue;
+                };
+                let Ok(raw_smiles) = edited.to_smiles() else {
+                    continue;
+                };
+                let Ok(raw_smiles) = String::from_utf8(raw_smiles.into_bytes()) else {
+                    continue;
+                };
+                let Ok(product) = Molecule::from_smiles(&raw_smiles) else {
+                    continue;
+                };
+                if product
+                    .fragments()
+                    .map_or(true, |fragments| fragments.len() != 1)
+                {
+                    continue;
+                }
+                let Ok(properties) = molecule_properties(&product) else {
+                    continue;
+                };
+                if properties.formula_counts != target
+                    || properties.exact_mass.map_or(true, |mass| {
+                        (parent_mass - mass - 18.010564684).abs() > 0.00001
+                    })
+                {
+                    continue;
+                }
+                results.push((
+                    properties.canonical_smiles,
+                    oxygen,
+                    alpha,
+                    beta,
+                    broken_index,
+                    promoted_index,
+                ));
+            }
+        }
+    }
+    results
 }
 
 #[derive(Clone, Debug)]
