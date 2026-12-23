@@ -63,7 +63,74 @@ fn native_parse_mspec(py: Python<'_>, path: &str) -> PyResult<PyLazyFrame> {
     if entries.last() == Some(&"") {
         entries.pop();
     }
-    let frame = df!("raw" => entries)
+    let declared_pattern =
+        regex::Regex::new(r"(?i)^[ \t]*Num[ _]*Peaks[ \t]*:[ \t]*(\d+)[ \t]*$").unwrap();
+    let peak_pattern = regex::Regex::new(r"^[ \t]*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)[ \t]+([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)(?:[ \t]|$)").unwrap();
+    let mut mass_rows = Vec::with_capacity(entries.len());
+    let mut intensity_rows = Vec::with_capacity(entries.len());
+    for (entry_index, entry) in entries.iter().enumerate() {
+        let lines: Vec<&str> = entry.lines().collect();
+        let declaration = lines
+            .iter()
+            .enumerate()
+            .find_map(|(index, line)| {
+                declared_pattern
+                    .captures(line)
+                    .map(|capture| (index, capture[1].to_owned()))
+            })
+            .map(|(index, count)| {
+                count
+                    .parse::<usize>()
+                    .map(|count| (index, count))
+                    .map_err(|_| {
+                        pyo3::exceptions::PyValueError::new_err(format!(
+                            "{path}: record {} has an invalid declared peak count {count}",
+                            entry_index + 1
+                        ))
+                    })
+            })
+            .transpose()?;
+        let mut masses = Vec::new();
+        let mut intensities = Vec::new();
+        for line in lines
+            .iter()
+            .skip(declaration.map_or(0, |(index, _)| index + 1))
+        {
+            let mut quote = None;
+            let mut start = 0;
+            for (index, character) in line
+                .char_indices()
+                .chain(std::iter::once((line.len(), ';')))
+            {
+                if matches!(character, '"' | '\'') {
+                    if quote == Some(character) {
+                        quote = None;
+                    } else if quote.is_none() {
+                        quote = Some(character);
+                    }
+                } else if character == ';' && quote.is_none() {
+                    if let Some(capture) = peak_pattern.captures(&line[start..index]) {
+                        masses.push(capture[1].parse::<f64>().unwrap());
+                        intensities.push(capture[2].parse::<f64>().unwrap());
+                    }
+                    start = index + 1;
+                }
+            }
+        }
+        if let Some((_, count)) = declaration {
+            if masses.len() != count || intensities.len() != count {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "{path}: record {} declares {count} peaks but parsed {} masses and {} intensities",
+                    entry_index + 1,
+                    masses.len(),
+                    intensities.len()
+                )));
+            }
+        }
+        mass_rows.push(Some(Series::new(PlSmallStr::EMPTY, masses)));
+        intensity_rows.push(Some(Series::new(PlSmallStr::EMPTY, intensities)));
+    }
+    let frame = df!("raw" => entries, "raw_spectrum_mz" => mass_rows, "raw_spectrum_intensity" => intensity_rows)
         .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?
         .lazy();
     let mut expressions = vec![
@@ -112,7 +179,10 @@ fn native_parse_mspec(py: Python<'_>, path: &str) -> PyResult<PyLazyFrame> {
         extract(r"(?i)Ion_?mode: (p|n)", "_ion_mode_short"),
         extract(r"(?i)Ion_?mode: (.+)", "ion_mode_full"),
         extract(r"(?i)Precursor_?type: (.+)", "precursor_type"),
-        extract(r"(?mi)^[ \t]*PrecursorMZ:[ \t]*([^\n]*)$", "_msn_precursor_mzs_raw"),
+        extract(
+            r"(?mi)^[ \t]*PrecursorMZ:[ \t]*([^\n]*)$",
+            "_msn_precursor_mzs_raw",
+        ),
         extract(r"(?mi)^[ \t]*msN_pathway:[ \t]*([^\n]*)$", "msn_pathway"),
         extract(
             r"(?i)(?:PrecursorMZ|Selected Ion m/z): (\d+\.?\d*)",
@@ -155,16 +225,10 @@ fn native_parse_mspec(py: Python<'_>, path: &str) -> PyResult<PyLazyFrame> {
             r"(?mi)^\s*(?:energ(?:y|ies)[^:\n]*|(?:[^M\n]|M[^S\n]|MS[^n\n]|MSn[^_\-\n])[^:\n]*energ(?:y|ies))[^:\n]*:\s*(.+)$",
             "collision_energy_raw",
         ),
-        col("raw")
-            .str()
-            .extract_all(lit(r"(\d+\.\d+)\s(\d+(\.\d+)?)"))
-            .alias("mz_intensity"),
     ];
     // Extraction order determines output column order.
-    let collision = expressions.pop().unwrap();
     let energy = expressions.pop().unwrap();
     expressions.insert(9, energy);
-    expressions.push(collision);
     let frame = frame.with_columns(expressions);
     let mut conversions = vec![
         col("nist_id").str().to_integer(lit(10), None, true),
@@ -259,26 +323,8 @@ fn native_parse_mspec(py: Python<'_>, path: &str) -> PyResult<PyLazyFrame> {
     for name in ["pubchem_cid", "num_explained_peaks"] {
         conversions.push(col(name).str().to_integer(lit(10), None, true));
     }
-    for (index, name) in [(0i64, "raw_spectrum_mz"), (1, "raw_spectrum_intensity")] {
-        conversions.push(
-            col("mz_intensity")
-                .list()
-                .eval(
-                    element()
-                        .str()
-                        .replace_all(lit(r"\s+"), lit(" "), false)
-                        .str()
-                        .split(lit(" "))
-                        .list()
-                        .get(lit(index), false)
-                        .strict_cast(DataType::Float64),
-                )
-                .alias(name),
-        );
-    }
     let frame = frame.with_columns(conversions).drop(cols([
         "raw",
-        "mz_intensity",
         "_pepmass",
         "ion_mode_full",
         "_ion_mode_short",
@@ -358,6 +404,9 @@ const MGF_KEYS: &[(&str, &str)] = &[
 fn native_parse_mgf(py: Python<'_>, path: &str, includes_msn: bool) -> PyResult<PyLazyFrame> {
     use pyo3::exceptions::PyValueError;
     let contents = read_text(py, path)?;
+    let includes_msn = includes_msn || regex::Regex::new(r"(?mi)^[ \t]*MSn_precursor_mzs[ \t]*=")
+        .unwrap()
+        .is_match(&contents);
     let entry_pattern = regex::Regex::new(r"(?s)BEGIN IONS(.*?)END IONS").unwrap();
     let entries: Vec<&str> = entry_pattern
         .captures_iter(&contents)
@@ -460,7 +509,7 @@ fn native_parse_mgf(py: Python<'_>, path: &str, includes_msn: bool) -> PyResult<
             fields.push(
                 col("entry")
                     .str()
-                    .extract(lit(format!(r"(?m)^{}=(.+)$", key)), 1)
+                    .extract(lit(format!(r"(?mi)^[ \t]*{}[ \t]*=(.+)$", key)), 1)
                     .alias(&key.to_lowercase()),
             );
         }
@@ -475,6 +524,25 @@ fn native_parse_mgf(py: Python<'_>, path: &str, includes_msn: bool) -> PyResult<
     let lower = col("ion_mode").str().to_lowercase();
     let mut conversions = vec![
         col("spectype").fill_null(lit("SINGLE_BEST_SCAN")),
+        col("charge").alias("msn_raw_charge"),
+        col("precursor_mz")
+            .str()
+            .strip_chars(lit(" \t"))
+            .str()
+            .replace(
+                lit(r"[ \t]+[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?[ \t]*$"),
+                lit(""),
+                false,
+            )
+            .alias("precursor_mz"),
+        col("charge")
+            .str()
+            .strip_chars(lit(" \t"))
+            .str()
+            .replace(lit(r"^(\d+)\+$"), lit("${1}"), false)
+            .str()
+            .replace(lit(r"^(\d+)-$"), lit("-${1}"), false)
+            .alias("charge"),
         when(lower.clone().eq(lit("positive")))
             .then(lit("P"))
             .when(lower.clone().eq(lit("negative")))
