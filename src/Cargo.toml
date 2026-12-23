@@ -8,11 +8,20 @@ name = "hrms_core"
 crate-type = ["rlib","cdylib"]
 path = "hrms_core/lib.rs"
 
+[[bin]]
+name = "hrms-build-spectral-library"
+path = "hrms_core/bin/build_spectral_library.rs"
+
+required-features = ["standalone"]
+
 [features]
 default = ["python"]
+standalone = []
 python = ["dep:pyo3", "dep:pyo3-polars", "dep:pyo3-ffi"]
 
 [dependencies]
+glob = "0.3"
+serde_json = "1"
 polars = { git = "https://github.com/pola-rs/polars.git", rev = "08b2814ce6386c0efe0fea512912353f42a8b7b6", features = ["lazy", "streaming", "parquet", "strings", "regex", "dtype-struct", "dtype-array", "dtype-full", "list_eval", "range", "cross_join", "is_between", "semi_anti_join", "object", "timezones", "abs", "string_to_integer", "pivot", "round_series", "is_close", "list_arithmetic", "diagonal_concat", "iejoin"] }
 pyo3 = { optional = true, version = "0.30.0", features = ["extension-module", "abi3-py312"] }
 pyo3-polars = { optional = true, git = "https://github.com/pola-rs/polars.git", rev = "08b2814ce6386c0efe0fea512912353f42a8b7b6", features = ["lazy", "derive", "dtype-struct","dtype-full", "dtype-array"] }

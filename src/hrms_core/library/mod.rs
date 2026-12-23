@@ -1,6 +1,11 @@
+pub mod cli;
 pub mod collision_energy;
 pub mod formula;
 pub mod noise;
+pub mod recovery;
+pub mod report;
+pub mod validation;
+pub mod workflow;
 
 pub mod annotation;
 pub(crate) mod deduplication;
@@ -57,6 +62,8 @@ fn native_remove_electronic_noise(frame: PyLazyFrame, library_path: &str) -> PyR
 
 #[cfg(feature = "python")]
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_function(wrap_pyfunction!(workflow::native_prepare_library, module)?)?;
+    cli::register(module)?;
     module.add_function(wrap_pyfunction!(native_normalize_library_plan, module)?)?;
     module.add_function(wrap_pyfunction!(native_process_library_batch, module)?)?;
     module.add_function(wrap_pyfunction!(native_annotate_library_plan, module)?)?;
