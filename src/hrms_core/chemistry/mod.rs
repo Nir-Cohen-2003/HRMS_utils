@@ -254,6 +254,7 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(native_msready, module)?)?;
     module.add_class::<PyMsReadyAudit>()?;
     module.add_function(wrap_pyfunction!(native_enumerate_parents, module)?)?;
+    module.add_function(wrap_pyfunction!(native_enumerate_two_bond_cleavages, module)?)?;
     module.add_function(wrap_pyfunction!(native_enumerate_water_losses, module)?)?;
     module.add_function(wrap_pyfunction!(native_cosmolkit_version, module)?)?;
     module.add_function(wrap_pyfunction!(native_structure_identity_lookup, module)?)?;
@@ -266,6 +267,387 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(native_exact_mass, module)?)?;
     module.add_function(wrap_pyfunction!(native_exact_mass_batch, module)?)?;
     Ok(())
+}
+
+type TwoBondTuple = (
+    String,
+    String,
+    usize,
+    Vec<usize>,
+    usize,
+    Vec<usize>,
+    String,
+    Vec<usize>,
+);
+
+#[pyfunction]
+fn native_enumerate_two_bond_cleavages(
+    inputs: Vec<(String, Vec<Vec<i64>>)>,
+) -> PyResult<Vec<TwoBondTuple>> {
+    use pyo3::exceptions::PyValueError;
+    for (_, targets) in &inputs {
+        if targets.iter().any(|target| {
+            target.len() != ELEMENTS.len()
+                || target.iter().any(|count| *count < 0)
+                || target.iter().all(|count| *count == 0)
+        }) {
+            return Err(PyValueError::new_err(
+                "Each target must contain 12 nonnegative element counts and at least one atom",
+            ));
+        }
+    }
+    Ok(inputs
+        .par_iter()
+        .flat_map_iter(|(smiles, targets)| enumerate_two_bond_cleavages(smiles, targets))
+        .collect())
+}
+
+fn ring_components(adjacency: &[Vec<(usize, usize)>], removed: &[usize]) -> Vec<Vec<usize>> {
+    let mut visited = vec![false; adjacency.len()];
+    let mut components = Vec::new();
+    for start in 0..adjacency.len() {
+        if visited[start] {
+            continue;
+        }
+        let mut pending = vec![start];
+        let mut component = Vec::new();
+        visited[start] = true;
+        while let Some(atom) = pending.pop() {
+            component.push(atom);
+            for &(neighbor, bond) in &adjacency[atom] {
+                if !removed.contains(&bond) && !visited[neighbor] {
+                    visited[neighbor] = true;
+                    pending.push(neighbor);
+                }
+            }
+        }
+        component.sort_unstable();
+        components.push(component);
+    }
+    components
+}
+
+fn enumerate_two_bond_cleavages(smiles: &str, targets: &[Vec<i64>]) -> Vec<TwoBondTuple> {
+    use cosmolkit::{
+        AtomId, AtomSpec, BondDirection, BondId, BondOrder, BondSpec, BondStereo, ChiralTag,
+        SubgraphSelection,
+    };
+    use std::collections::HashSet;
+    if targets.is_empty() || validate_parent_structure(smiles).is_err() {
+        return Vec::new();
+    }
+    let parameters = cosmolkit::SmilesParseParams {
+        remove_hs: false,
+        ..Default::default()
+    };
+    let Ok(parent) = Molecule::from_smiles_with_params(smiles, &parameters) else {
+        return Vec::new();
+    };
+    if parent
+        .atoms()
+        .iter()
+        .map(|atom| i32::from(atom.formal_charge()))
+        .sum::<i32>()
+        != 0
+        || parent
+            .atoms()
+            .iter()
+            .any(|atom| atom.isotope().is_some() || atom.radical_electrons() != 0)
+    {
+        return Vec::new();
+    }
+    let Ok(molecule) = parent.with_kekulized_bonds() else {
+        return Vec::new();
+    };
+    let mut adjacency = vec![Vec::new(); molecule.num_atoms()];
+    for (index, bond) in molecule.bonds().iter().enumerate() {
+        let left = bond.begin().index();
+        let right = bond.end().index();
+        adjacency[left].push((right, index));
+        adjacency[right].push((left, index));
+    }
+    let mut atom_counts = Vec::with_capacity(molecule.num_atoms());
+    let mut hydrogens = Vec::with_capacity(molecule.num_atoms());
+    let mut total = [0_i64; 12];
+    let atomic_numbers = [1, 6, 7, 8, 9, 11, 15, 16, 17, 19, 35, 53];
+    for (index, atom) in molecule.atoms().iter().enumerate() {
+        let Some(element) = atomic_numbers
+            .iter()
+            .position(|number| *number == atom.atomic_number())
+        else {
+            return Vec::new();
+        };
+        let Ok(hydrogen_count) = molecule.atom(AtomId::new(index)).unwrap().total_hydrogens()
+        else {
+            return Vec::new();
+        };
+        let Ok(hydrogen_count) = u8::try_from(hydrogen_count) else {
+            return Vec::new();
+        };
+        let mut counts = [0_i64; 12];
+        counts[element] += 1;
+        counts[0] += i64::from(hydrogen_count);
+        for position in 0..12 {
+            total[position] += counts[position];
+        }
+        atom_counts.push(counts);
+        hydrogens.push(hydrogen_count);
+    }
+    let Ok(parent_formula) = parent.molecular_formula() else {
+        return Vec::new();
+    };
+    let Ok(parent_formula) = formula_counts(&parent_formula) else {
+        return Vec::new();
+    };
+    if total != parent_formula {
+        return Vec::new();
+    }
+    let targets: HashSet<[i64; 12]> = targets
+        .iter()
+        .filter_map(|target| target.as_slice().try_into().ok())
+        .collect();
+    let eligible: Vec<usize> = molecule
+        .bonds()
+        .iter()
+        .enumerate()
+        .filter_map(|(index, bond)| {
+            let left = bond.begin().index();
+            let right = bond.end().index();
+            (bond.order() == BondOrder::Single
+                && molecule.atoms()[left].atomic_number() > 1
+                && molecule.atoms()[right].atomic_number() > 1
+                && ring_components(&adjacency, &[index]).len() == 1)
+                .then_some(index)
+        })
+        .collect();
+    let mut results = Vec::new();
+    for (offset, &first) in eligible.iter().enumerate() {
+        for &second in &eligible[offset + 1..] {
+            let components = ring_components(&adjacency, &[first, second]);
+            if components.len() != 2 {
+                continue;
+            }
+            for atoms in &components {
+                let mut composition = [0_i64; 12];
+                for &atom in atoms {
+                    for position in 0..12 {
+                        composition[position] += atom_counts[atom][position];
+                    }
+                }
+                let mut capped_composition = composition;
+                capped_composition[0] += 2;
+                let needs_capped = targets.contains(&capped_composition);
+                let needs_conserved = targets.contains(&composition);
+                if !needs_capped && !needs_conserved {
+                    continue;
+                }
+                let endpoints: Vec<[usize; 2]> = [first, second]
+                    .iter()
+                    .map(|&index| {
+                        let bond = &molecule.bonds()[index];
+                        let left = bond.begin().index();
+                        let right = bond.end().index();
+                        if atoms.binary_search(&left).is_ok() {
+                            [left, right]
+                        } else {
+                            [right, left]
+                        }
+                    })
+                    .collect();
+                if endpoints.iter().any(|ends| {
+                    atoms.binary_search(&ends[0]).is_err() || atoms.binary_search(&ends[1]).is_ok()
+                }) {
+                    continue;
+                }
+                let retained = [endpoints[0][0], endpoints[1][0]];
+                // Bond stereo whose definition touches an edited site cannot safely be retained.
+                if molecule.bonds().iter().any(|bond| {
+                    let touches_site = retained.contains(&bond.begin().index())
+                        || retained.contains(&bond.end().index())
+                        || bond.stereo_atoms().is_some_and(|atoms| {
+                            atoms.iter().any(|atom| retained.contains(&atom.index()))
+                        });
+                    touches_site
+                        && (bond.direction() != BondDirection::None
+                            || bond.stereo() != BondStereo::None)
+                }) {
+                    continue;
+                }
+                let existing = adjacency[retained[0]]
+                    .iter()
+                    .find(|&&(neighbor, bond)| {
+                        neighbor == retained[1] && bond != first && bond != second
+                    })
+                    .map(|&(_, bond)| bond);
+                for path in [
+                    "two_bond_capped",
+                    "two_bond_speculative_join",
+                    "two_bond_speculative_promote",
+                ] {
+                    if (path == "two_bond_capped" && !needs_capped)
+                        || (path != "two_bond_capped"
+                            && (!needs_conserved || retained[0] == retained[1]))
+                    {
+                        continue;
+                    }
+                    if path == "two_bond_speculative_join" && existing.is_some() {
+                        continue;
+                    }
+                    if path == "two_bond_speculative_promote"
+                        && existing.map_or(true, |index| {
+                            molecule.bonds()[index].order() != BondOrder::Single
+                        })
+                    {
+                        continue;
+                    }
+                    let selected_bonds: Vec<BondId> = molecule
+                        .bonds()
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, bond)| {
+                            (index != first
+                                && index != second
+                                && atoms.binary_search(&bond.begin().index()).is_ok()
+                                && atoms.binary_search(&bond.end().index()).is_ok())
+                            .then_some(BondId::new(index))
+                        })
+                        .collect();
+                    let selection = SubgraphSelection::atoms_and_bonds(
+                        atoms.iter().copied().map(AtomId::new).collect(),
+                        selected_bonds,
+                    );
+                    let Ok(subgraph) = molecule.extract_subgraph(&selection) else {
+                        continue;
+                    };
+                    let mut edited = subgraph.molecule().clone();
+                    let local: Vec<usize> = retained
+                        .iter()
+                        .map(|index| atoms.binary_search(index).unwrap())
+                        .collect();
+                    let mut valid = true;
+                    for &index in &local {
+                        let source = atoms[index];
+                        let atom = &edited.atoms()[index];
+                        let extra = if path == "two_bond_capped" {
+                            local.iter().filter(|&&end| end == index).count() as u8
+                        } else {
+                            0
+                        };
+                        let Some(hydrogen_count) = hydrogens[source].checked_add(extra) else {
+                            valid = false;
+                            break;
+                        };
+                        let mut replacement = AtomSpec::new(atom.element())
+                            .with_formal_charge(atom.formal_charge())
+                            .with_explicit_hydrogens(hydrogen_count)
+                            .with_chiral_tag(ChiralTag::Unspecified)
+                            .with_aromatic(false)
+                            .with_no_implicit(true)
+                            .with_hybridization(atom.hybridization());
+                        if let Some(map) = atom.atom_map() {
+                            replacement = replacement.with_atom_map(map);
+                        }
+                        match edited.with_atom_replaced(AtomId::new(index), &replacement, true) {
+                            Ok(next) => edited = next,
+                            Err(_) => {
+                                valid = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !valid {
+                        continue;
+                    }
+                    if path != "two_bond_capped" {
+                        let mut builder = edited.to_builder();
+                        let changed = if path == "two_bond_speculative_join" {
+                            builder
+                                .add_bond(BondSpec::new(
+                                    AtomId::new(local[0]),
+                                    AtomId::new(local[1]),
+                                    BondOrder::Single,
+                                ))
+                                .map(|_| ())
+                        } else {
+                            let Some(bond) = subgraph
+                                .mapping()
+                                .source_bond_indices()
+                                .iter()
+                                .position(|id| id.index() == existing.unwrap())
+                            else {
+                                continue;
+                            };
+                            builder.set_bond_order(BondId::new(bond), BondOrder::Double)
+                        };
+                        if changed.is_err() {
+                            continue;
+                        }
+                        let Ok(next) = builder.build() else {
+                            continue;
+                        };
+                        edited = next;
+                    }
+                    let Ok(raw) = edited.to_smiles() else {
+                        continue;
+                    };
+                    let Ok(raw) = String::from_utf8(raw.into_bytes()) else {
+                        continue;
+                    };
+                    let Ok(product) = Molecule::from_smiles(&raw) else {
+                        continue;
+                    };
+                    if product
+                        .fragments()
+                        .map_or(true, |fragments| fragments.len() != 1)
+                        || product
+                            .atoms()
+                            .iter()
+                            .map(|atom| i32::from(atom.formal_charge()))
+                            .sum::<i32>()
+                            != 0
+                        || product
+                            .atoms()
+                            .iter()
+                            .any(|atom| atom.radical_electrons() != 0)
+                    {
+                        continue;
+                    }
+                    let Ok(formula) = product.molecular_formula() else {
+                        continue;
+                    };
+                    let expected = if path == "two_bond_capped" {
+                        capped_composition
+                    } else {
+                        composition
+                    };
+                    if formula_counts(&formula).ok() != Some(expected)
+                        || product
+                            .exact_molecular_weight()
+                            .map_or(true, |mass| !mass.is_finite())
+                    {
+                        continue;
+                    }
+                    let Ok(canonical) = product.to_smiles() else {
+                        continue;
+                    };
+                    let Ok(canonical) = String::from_utf8(canonical.into_bytes()) else {
+                        continue;
+                    };
+                    results.push((
+                        smiles.to_owned(),
+                        canonical,
+                        first,
+                        endpoints[0].to_vec(),
+                        second,
+                        endpoints[1].to_vec(),
+                        path.to_owned(),
+                        atoms.clone(),
+                    ));
+                }
+            }
+        }
+    }
+    results
 }
 
 type WaterLossTuple = (String, usize, usize, usize, usize, usize);
