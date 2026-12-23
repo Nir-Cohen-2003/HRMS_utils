@@ -1,4 +1,4 @@
-"""Read source spectra and resolve exact parent structures."""
+"""Normalize raw and prepared spectra for reusable recovery."""
 
 from __future__ import annotations
 
@@ -8,62 +8,96 @@ from hrms_utils._internal import native_smiles_to_properties
 from hrms_utils.formats.mgf import parse_mgf
 from hrms_utils.formats.nist_mspec import parse_mspec
 
+SUPPORTED_SUFFIXES = {".msp", ".mspec", ".mgf", ".parquet"}
 
-def read_input(path: Path, source: str) -> pl.DataFrame:
-    frame = (
-        parse_mgf(path, includes_MSn=True) if source == "msnlib" else parse_mspec(path)
-    ).with_row_index("row_id")
-    required = {
-        "mslevel",
-        "raw_spectrum_mz",
-        "raw_spectrum_intensity",
-        "msn_precursor_mzs",
-    }
-    if source == "nist":
-        required.add("msn_pathway")
-    missing = required - set(frame.collect_schema().names())
-    if missing:
-        raise RuntimeError(
-            f"Installed hrms_utils reader lacks {sorted(missing)}; install a build with ordered MSn paths and corrected MGF peak parsing"
-        )
-    frame = frame.filter(pl.col("mslevel") >= 3)
-    if source == "msnlib":
-        frame = frame.filter(
-            ~pl.col("spectype")
-            .fill_null("")
-            .str.to_uppercase()
-            .str.contains("PSEUDO_MS2")
-        )
-    data = frame.collect().with_columns(pl.lit(path.name).alias("input_file"))
-    invalid_peaks = (
-        pl.col("raw_spectrum_mz").is_null()
-        | pl.col("raw_spectrum_intensity").is_null()
-        | (
-            pl.col("raw_spectrum_mz").list.len()
-            != pl.col("raw_spectrum_intensity").list.len()
-        )
+
+def source_family(column: str) -> pl.Expr:
+    basename = (
+        pl.col(column)
+        .str.replace_all(r"\\", "/")
+        .str.split("/")
+        .list.last()
+        .str.to_lowercase()
     )
-    if source == "nist":
-        invalid_peaks = (
-            invalid_peaks
-            | pl.col("num_peaks").is_null()
-            | (pl.col("num_peaks") != pl.col("raw_spectrum_mz").list.len())
-            | (pl.col("num_peaks") != pl.col("raw_spectrum_intensity").list.len())
+    return (
+        pl.when(
+            basename.str.contains(
+                r"^(?:nist_hr_msms2_[0-9]+|hr_msms_[0-9]+)[.](?:mspec|msp)$"
+            )
         )
-    elif "num_peaks" in data.columns:
-        invalid_peaks = invalid_peaks | (
-            pl.col("num_peaks").is_not_null()
-            & (pl.col("num_peaks") != pl.col("raw_spectrum_mz").list.len())
-        )
-    invalid_count = len(data.filter(invalid_peaks.fill_null(True)))
-    if invalid_count:
-        raise ValueError(
-            f"{path}: {invalid_count} records have inconsistent peak counts"
-        )
-    if source == "msnlib":
-        return data
-    # Only an initial protonated/deprotonated molecule, followed by neutral losses,
-    # establishes the fragment ion hypothesis. Numeric labels can mark later stages.
+        .then(pl.lit("nist"))
+        .when(basename.str.contains(r"_(?:pos|neg)_ms[2n][.]mgf$"))
+        .then(pl.lit("msnlib"))
+        .otherwise(pl.lit("unknown"))
+    )
+
+
+def prepare_spectra(spectra: pl.LazyFrame) -> pl.LazyFrame:
+    """Normalize measured spectra without inventing missing MSn isolation paths."""
+    schema = spectra.collect_schema()
+    names = schema.names()
+    if (
+        "raw_precursor_type" in names
+        and "parent_inchikey" in names
+        and "source_family" in names
+    ):
+        return spectra
+    missing = {"mslevel", "raw_spectrum_mz", "raw_spectrum_intensity"} - set(names)
+    if missing:
+        raise ValueError(f"Spectra missing required columns: {sorted(missing)}")
+    optional = {
+        "input_file": pl.String,
+        "source_file": pl.String,
+        "msn_pathway": pl.String,
+        "precursor_type": pl.String,
+        "smiles": pl.String,
+        "inchikey": pl.String,
+        "msn_parent_inchikey": pl.String,
+        "charge": pl.String,
+        "msn_raw_charge": pl.String,
+        "ion_mode": pl.String,
+        "precursor_mz": pl.Float64,
+        "msn_precursor_mzs": pl.List(pl.Float64),
+        "msn_collision_energies": pl.List(pl.List(pl.Float64)),
+        "msn_fragmentation_methods": pl.List(pl.String),
+        "collision_energy_raw": pl.String,
+        "molecular_formula": pl.String,
+        "instrument": pl.String,
+        "instrument_type": pl.String,
+        "usi": pl.List(pl.String),
+        "spectype": pl.String,
+        "name": pl.String,
+        "source_row_id": pl.UInt32,
+    }
+    spectra = spectra.with_columns(
+        [
+            pl.lit(None, dtype=dtype).alias(name)
+            for name, dtype in optional.items()
+            if name not in names
+        ]
+    )
+    if "row_id" not in names:
+        spectra = spectra.with_row_index("row_id")
+    spectra = spectra.with_columns(
+        pl.coalesce(pl.col("source_file"), pl.col("input_file"))
+        .cast(pl.String)
+        .alias("input_file"),
+        pl.col("precursor_type").cast(pl.String).alias("raw_precursor_type"),
+        pl.col("smiles").cast(pl.String).alias("raw_smiles"),
+        pl.coalesce("msn_parent_inchikey", "inchikey")
+        .cast(pl.String)
+        .alias("parent_inchikey"),
+        pl.coalesce("msn_raw_charge", "charge").cast(pl.String).alias("raw_charge"),
+        pl.col("mslevel").cast(pl.Int64, strict=False),
+        pl.col("raw_spectrum_mz").cast(pl.List(pl.Float64)),
+        pl.col("raw_spectrum_intensity").cast(pl.List(pl.Float64)),
+        pl.when(pl.col("ion_mode").str.to_uppercase().is_in(["P", "POSITIVE"]))
+        .then(pl.lit("P"))
+        .when(pl.col("ion_mode").str.to_uppercase().is_in(["N", "NEGATIVE"]))
+        .then(pl.lit("N"))
+        .otherwise(pl.lit(None, dtype=pl.String))
+        .alias("ion_mode"),
+    )
     positive = r"^\[M\+H(?:-[0-9]*[A-Z][A-Za-z0-9]*)*\]\+$"
     negative = r"^\[M-H(?:-[0-9]*[A-Z][A-Za-z0-9]*)*\]-$"
     later_positive = (
@@ -130,38 +164,224 @@ def read_input(path: Path, source: str) -> pl.DataFrame:
             r"^(?:\[M-H(?:-[0-9]*[A-Z][A-Za-z0-9]*)*\]|\[[0-9]+(?:[.][0-9]+)?\])-$"
         )
     )
-    return data.rename(
-        {
-            "precursor_type": "raw_precursor_type",
-            "smiles": "raw_smiles",
-            "inchikey": "parent_inchikey",
-            "charge": "raw_charge",
-        }
-    ).with_columns(
-        pl.when(positive_path)
+    return spectra.with_columns(
+        source_family("input_file").alias("source_family"),
+        pl.col("source_row_id").cast(pl.UInt32),
+        pl.when(pl.col("mslevel") == 2)
+        .then(
+            pl.coalesce(
+                pl.col("msn_precursor_mzs"), pl.concat_list(pl.col("precursor_mz"))
+            )
+        )
+        .otherwise(pl.col("msn_precursor_mzs"))
+        .alias("msn_precursor_mzs"),
+        pl.when(pl.col("mslevel") == 2)
+        .then(pl.col("raw_precursor_type"))
+        .when(positive_path)
         .then(pl.lit("[M+H]+"))
         .when(negative_path)
         .then(pl.lit("[M-H]-"))
+        .when(
+            pl.col("msn_pathway").is_null()
+            & (pl.col("input_file").str.to_lowercase().str.ends_with(".mgf"))
+        )
+        .then(pl.col("raw_precursor_type"))
         .otherwise(pl.lit(None, dtype=pl.String))
         .alias("precursor_type"),
-        pl.when(positive_path)
+        pl.when(pl.col("raw_charge").str.strip_chars().is_in(["1+", "+1", "+"]))
         .then(pl.lit(1))
-        .when(negative_path)
+        .when(pl.col("raw_charge").str.strip_chars().is_in(["1-", "-1", "-"]))
         .then(pl.lit(-1))
-        .otherwise(pl.lit(None, dtype=pl.Int64))
-        .alias("charge"),
-        pl.lit(None, dtype=pl.String).alias("smiles"),
-        pl.lit(None, dtype=pl.String).alias("usi"),
-        pl.lit(None, dtype=pl.String).alias("spectype"),
-        pl.concat_list(
-            pl.col("collision_energy_raw")
-            .str.extract(r"(?i)NCE\s*=\s*([0-9.]+)\s*%", 1)
-            .cast(pl.Float64, strict=False)
+        .when(
+            (pl.col("raw_charge").str.strip_chars() == "1")
+            & (pl.col("ion_mode") == "N")
         )
-        .list.eval(pl.concat_list(pl.element()))
-        .alias("msn_collision_energies"),
-        pl.lit(None, dtype=pl.List(pl.String)).alias("msn_fragmentation_methods"),
+        .then(pl.lit(-1))
+        .otherwise(pl.col("raw_charge").cast(pl.Int64, strict=False))
+        .alias("charge"),
+        pl.coalesce(
+            pl.col("msn_collision_energies"),
+            pl.concat_list(
+                pl.col("collision_energy_raw")
+                .str.extract(r"(?i)NCE\s*=\s*([0-9.]+)\s*%", 1)
+                .cast(pl.Float64, strict=False)
+            ).list.eval(pl.concat_list(pl.element())),
+        ).alias("msn_collision_energies"),
     )
+
+
+def select_spectra_paths(paths: list[Path]) -> list[Path]:
+    selected: list[Path] = []
+    for path in paths:
+        if path.is_dir():
+            selected.extend(
+                sorted(
+                    p
+                    for p in path.iterdir()
+                    if p.is_file() and p.suffix.lower() in SUPPORTED_SUFFIXES
+                )
+            )
+        elif not path.is_file():
+            raise FileNotFoundError(path)
+        elif path.suffix.lower() not in SUPPORTED_SUFFIXES:
+            raise ValueError(f"Unsupported spectra file: {path}")
+        else:
+            selected.append(path)
+    if not selected:
+        raise ValueError("No supported spectra files selected")
+    resolved = [p.resolve() for p in selected]
+    if len(set(resolved)) != len(resolved):
+        raise ValueError("Duplicate spectra paths")
+    raw_names = [
+        path.name.lower() for path in selected if path.suffix.lower() != ".parquet"
+    ]
+    if len(set(raw_names)) != len(raw_names):
+        raise ValueError(
+            "Raw spectra files have duplicate basenames and ambiguous provenance"
+        )
+    return selected
+
+
+MAIN_SCHEMA: dict[str, pl.DataType] = {
+    "name": pl.String,
+    "source_file": pl.String,
+    "source_row_id": pl.UInt32,
+    "mslevel": pl.Int64,
+    "precursor_type": pl.String,
+    "precursor_mz": pl.Float64,
+    "charge": pl.String,
+    "msn_raw_charge": pl.String,
+    "ion_mode": pl.String,
+    "inchikey": pl.String,
+    "msn_parent_inchikey": pl.String,
+    "feature_id": pl.String,
+    "fragmentation_method": pl.String,
+    "msn_isolation_windows": pl.List(pl.Float64),
+    "smiles": pl.String,
+    "molecular_formula": pl.String,
+    "raw_spectrum_mz": pl.List(pl.Float64),
+    "raw_spectrum_intensity": pl.List(pl.Float64),
+    "msn_precursor_mzs": pl.List(pl.Float64),
+    "msn_collision_energies": pl.List(pl.List(pl.Float64)),
+    "msn_fragmentation_methods": pl.List(pl.String),
+    "msn_pathway": pl.String,
+    "instrument": pl.String,
+    "instrument_type": pl.String,
+    "collision_energy_raw": pl.String,
+    "collision_energy_NCE": pl.Float64,
+    "collision_energy_ev": pl.Float64,
+    "spectype": pl.String,
+    "nist_id": pl.Int64,
+    "db_id": pl.Int64,
+    "usi": pl.List(pl.String),
+    "num_peaks": pl.Int64,
+}
+
+
+def scan_spectra(paths: list[Path]) -> pl.LazyFrame:
+    """Read paths into the common prepared spectral-library schema."""
+    frames = []
+    for path in select_spectra_paths(paths):
+        suffix = path.suffix.lower()
+        frame = (
+            pl.scan_parquet(path)
+            if suffix == ".parquet"
+            else (
+                parse_mgf(path, includes_MSn=True)
+                if suffix == ".mgf"
+                else parse_mspec(path)
+            )
+        )
+        schema = frame.collect_schema()
+        names = schema.names()
+        missing = {"mslevel", "raw_spectrum_mz", "raw_spectrum_intensity"} - set(names)
+        if missing:
+            raise ValueError(f"{path}: missing required columns: {sorted(missing)}")
+        if "source_row_id" not in names and suffix != ".parquet":
+            frame = frame.with_row_index("source_row_id")
+            names.append("source_row_id")
+        if "source_file" not in names:
+            frame = frame.with_columns(
+                pl.lit(
+                    path.name if suffix != ".parquet" else None, dtype=pl.String
+                ).alias("source_file")
+            )
+            names.append("source_file")
+        if "usi" in names and schema["usi"] == pl.String:
+            frame = frame.with_columns(pl.concat_list("usi").alias("usi"))
+        expressions = [
+            pl.col(name).cast(dtype, strict=False).alias(name)
+            if name in names
+            else pl.lit(None, dtype=dtype).alias(name)
+            for name, dtype in MAIN_SCHEMA.items()
+        ]
+        frames.append(frame.select(expressions))
+    return pl.concat(frames, how="vertical")
+
+
+def materialize_spectra(paths: list[Path], output: Path) -> None:
+    scan_spectra(paths).sink_parquet(output)
+    invalid = (
+        pl.scan_parquet(output)
+        .filter(
+            pl.col("raw_spectrum_mz").is_null()
+            | pl.col("raw_spectrum_intensity").is_null()
+            | (
+                pl.col("raw_spectrum_mz").list.len()
+                != pl.col("raw_spectrum_intensity").list.len()
+            )
+            | (
+                pl.col("num_peaks").is_not_null()
+                & (pl.col("num_peaks") != pl.col("raw_spectrum_mz").list.len())
+            )
+        )
+        .select(pl.len())
+        .collect()
+        .item()
+    )
+    if invalid:
+        raise ValueError(f"{invalid} spectra have inconsistent peak counts")
+
+
+def select_recovery_spectra(spectra: pl.LazyFrame) -> pl.LazyFrame:
+    """Select MS3+ and plausible annotated MS2, retaining malformed losses."""
+    label = (
+        pl.col("raw_precursor_type")
+        .str.replace_all(r"[−–—]", "-")
+        .str.replace_all(r"\s+", "")
+    )
+    return spectra.filter(
+        (pl.col("mslevel") >= 3)
+        | (
+            (pl.col("mslevel") == 2)
+            & label.str.contains(r"\[[^]]*-")
+            & (label != "[M-H]-")
+        )
+    ).filter(
+        ~pl.col("spectype").fill_null("").str.to_uppercase().str.contains("PSEUDO_MS2")
+        & ~(
+            (pl.col("mslevel") == 2)
+            & pl.col("input_file")
+            .fill_null("")
+            .str.to_lowercase()
+            .str.contains(r"_(?:pos|neg)_ms2[.]mgf$")
+        )
+    )
+
+
+def recover_spectra(
+    spectra: pl.LazyFrame, tolerance: float = 5.0, structures: list[Path] | None = None
+) -> tuple[pl.DataFrame, pl.DataFrame]:
+    """Resolve parents and recover eligible prepared spectra with explicit settings."""
+    from .recovery import recover
+
+    frame = (
+        select_recovery_spectra(prepare_spectra(spectra))
+        .drop("row_id")
+        .with_row_index("row_id")
+        .collect()
+    )
+    return recover(resolve_inline_parents(frame, structures or []), tolerance)
 
 
 def resolve_parents(keys: pl.Series, paths: list[Path]) -> pl.DataFrame:
@@ -260,4 +480,91 @@ def resolve_parents(keys: pl.Series, paths: list[Path]) -> pl.DataFrame:
         )
         .drop("valid_canonical")
         .select(list(schema))
+    )
+
+
+def resolve_inline_parents(frame: pl.DataFrame, paths: list[Path]) -> pl.DataFrame:
+    """Validate inline identities and record conflicts with explicit mappings."""
+    from .neutral_loss import parse_formula
+
+    values = frame.get_column("raw_smiles").drop_nulls().unique().to_list()
+    formulas = frame.get_column("molecular_formula").drop_nulls().unique().to_list()
+    formula_mapping = pl.DataFrame(
+        {
+            "molecular_formula": formulas,
+            "metadata_counts": [parse_formula(value) for value in formulas],
+        },
+        schema={"molecular_formula": pl.String, "metadata_counts": pl.List(pl.Int64)},
+    )
+    outcomes = []
+    for offset in range(0, len(values), 5000):
+        outcomes.extend(native_smiles_to_properties(values[offset : offset + 5000]))
+    identities = pl.DataFrame(
+        {
+            "raw_smiles": values,
+            "inline_smiles": [item[1][0] if item[1] else None for item in outcomes],
+            "inline_key": [item[1][2] if item[1] else None for item in outcomes],
+            "inline_counts": [item[1][3] if item[1] else None for item in outcomes],
+        },
+        schema={
+            "raw_smiles": pl.String,
+            "inline_smiles": pl.String,
+            "inline_key": pl.String,
+            "inline_counts": pl.List(pl.Int64),
+        },
+    )
+    parents = resolve_parents(frame.get_column("parent_inchikey"), paths).rename(
+        {"smiles": "external_smiles", "parent_resolution": "external_resolution"}
+    )
+    return (
+        frame.drop("smiles")
+        .join(identities, on="raw_smiles", how="left")
+        .join(formula_mapping, on="molecular_formula", how="left")
+        .join(parents, on="parent_inchikey", how="left")
+        .with_columns(
+            (
+                pl.col("inline_key").is_not_null()
+                & pl.col("parent_inchikey").is_not_null()
+                & (pl.col("inline_key") != pl.col("parent_inchikey"))
+            )
+            .fill_null(False)
+            .alias("inline_key_conflict"),
+            (
+                pl.col("molecular_formula").is_not_null()
+                & (pl.col("inline_counts") != pl.col("metadata_counts"))
+            )
+            .fill_null(False)
+            .alias("inline_formula_conflict"),
+            (
+                pl.col("inline_smiles").is_not_null()
+                & pl.col("external_smiles").is_not_null()
+                & (pl.col("inline_smiles") != pl.col("external_smiles"))
+            )
+            .fill_null(False)
+            .alias("external_structure_conflict"),
+            pl.when(
+                (
+                    pl.col("parent_inchikey").is_null()
+                    | (pl.col("inline_key") == pl.col("parent_inchikey"))
+                )
+            )
+            .then(pl.col("inline_smiles"))
+            .otherwise(pl.lit(None, dtype=pl.String))
+            .alias("verified_inline"),
+        )
+        .with_columns(
+            pl.coalesce("verified_inline", "external_smiles").alias("smiles"),
+            pl.when(pl.col("verified_inline").is_not_null())
+            .then(pl.lit("inline"))
+            .when(pl.col("external_smiles").is_not_null())
+            .then(pl.lit("exact"))
+            .when(pl.col("inline_key_conflict"))
+            .then(pl.lit("inline_key_mismatch"))
+            .when(
+                pl.col("raw_smiles").is_not_null() & pl.col("inline_smiles").is_null()
+            )
+            .then(pl.lit("invalid_inline"))
+            .otherwise(pl.col("external_resolution").fill_null("missing"))
+            .alias("parent_resolution"),
+        )
     )

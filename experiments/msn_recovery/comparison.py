@@ -94,7 +94,9 @@ def clean_peaks(frame: pl.DataFrame, identifier: str) -> pl.DataFrame:
     )
 
 
-def reference_source_allowed(excluded_basenames: list[str], source: str) -> pl.Expr:
+def reference_source_allowed(
+    excluded_basenames: list[str], source: str, has_spectype: bool = False
+) -> pl.Expr:
     basename = (
         pl.col("source_file")
         .str.replace_all(r"\\", "/")
@@ -108,11 +110,25 @@ def reference_source_allowed(excluded_basenames: list[str], source: str) -> pl.E
         & (basename.str.strip_chars().str.len_chars() > 0)
         & ~basename.is_in(excluded)
         & ~basename.str.contains(r"pseudo")
-        & ~basename.str.contains(r"_(?:pos|neg)_ms[2n][.]mgf$")
+        & ~basename.str.contains(r"_(?:pos|neg)_ms2[.]mgf$")
     )
+    if has_spectype:
+        spectrum_type = (
+            pl.col("spectype").fill_null("").str.strip_chars().str.to_uppercase()
+        )
+        allowed = allowed & ~spectrum_type.str.contains("PSEUDO_MS2")
+        genuine_msn = spectrum_type.is_in(
+            ["SINGLE_SCAN", "SINGLE_BEST_SCAN", "SAME_ENERGY", "ALL_ENERGIES"]
+        )
+    else:
+        genuine_msn = pl.lit(False)
+    msn_source = basename.str.contains(r"_(?:pos|neg)_msn[.]mgf$")
+    allowed = allowed & (~msn_source | (genuine_msn & pl.lit(source == "nist")))
+    if source == "unknown":
+        return pl.lit(False)
     if source == "nist":
         allowed = allowed & ~basename.str.contains(
-            r"^(?:nist_hr_msms2_[0-9]+|hr_msms_[0-9]+)[.]mspec$"
+            r"^(?:nist_hr_msms2_[0-9]+|hr_msms_[0-9]+)[.](?:mspec|msp)$"
         )
     return allowed
 
@@ -255,14 +271,15 @@ def compare(
     missing = sorted(set(needed) - set(reference_schema.names()))
     if missing:
         raise ValueError(f"Reference is missing required columns: {missing}")
+    reference_scan = pl.scan_parquet(reference_path).with_row_index("reference_id")
     references = (
-        pl.scan_parquet(reference_path)
-        .with_row_index("reference_id")
-        .filter(
+        reference_scan.filter(
             (pl.col("mslevel") == 2)
             & pl.col("base_inchikey").is_in(keys)
             & pl.col("source_file").is_not_null()
-            & reference_source_allowed(excluded_basenames, source)
+            & reference_source_allowed(
+                excluded_basenames, source, "spectype" in reference_schema.names()
+            )
         )
         .select(needed + ["reference_id"])
         .collect()
@@ -455,9 +472,14 @@ def compare(
                 "best_comparable_reference_nce": pl.Float64,
             }
         )
-    return comparison_status(
+    result = comparison_status(
         base.join(summary, on="candidate_id", how="left").with_columns(
             pl.col("scored_count", "comparable_count").fill_null(0)
         ),
         configuration,
     )
+    if source == "unknown":
+        result = result.with_columns(
+            pl.lit("independence_unverified").alias("comparison_status")
+        )
+    return result

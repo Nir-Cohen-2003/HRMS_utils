@@ -10,6 +10,8 @@ from hrms_utils._internal import (
 )
 from hrms_utils.formats._smiles_formula import smiles_to_formula
 
+from .neutral_loss import formula_lookup, loss_lookup
+
 
 def enumerate_components(smiles: pl.Series) -> tuple[pl.DataFrame, pl.DataFrame]:
     values = smiles.drop_nulls().unique().to_list()
@@ -117,12 +119,363 @@ def decompose(frame: pl.DataFrame, mass_column: str, tolerance: float) -> pl.Dat
     return frame.join(lookup, on=[mass_column, "parent_formula", "mode"], how="inner")
 
 
+def enumerate_second_ms2_cuts(
+    decomposed: pl.DataFrame, components: pl.DataFrame
+) -> pl.DataFrame:
+    """Limit second cuts to intermediates able to contain the target composition."""
+    first = (
+        decomposed.filter(pl.col("mslevel") == 2)
+        .select("row_id", "smiles", "mode", "target_formula", "ion_formula")
+        .unique()
+        .join(components, on="smiles")
+        .with_columns(
+            (pl.col("component_formula") - pl.col("target_formula")).alias("remaining")
+        )
+        .filter(
+            (pl.col("remaining").arr.min() >= 0)
+            & (pl.col("remaining").arr.to_list().list.slice(1).list.sum() > 0)
+        )
+    )
+    _, descendants = enumerate_components(first.get_column("component_smiles"))
+    targets = (
+        first.select(
+            pl.col("component_smiles").alias("intermediate_smiles"), "target_formula"
+        )
+        .unique()
+        .join(
+            descendants.rename({"smiles": "intermediate_smiles"}),
+            on="intermediate_smiles",
+        )
+        .filter(pl.col("component_formula") == pl.col("target_formula"))
+    )
+    second = (
+        first.select(
+            "row_id",
+            "mode",
+            "target_formula",
+            "ion_formula",
+            pl.col("component_smiles").alias("intermediate_smiles"),
+            pl.col("bond_index").alias("first_bond_index"),
+        )
+        .unique()
+        .join(targets, on=["intermediate_smiles", "target_formula"])
+    )
+    return (
+        decomposed.filter(pl.col("mslevel") == 2)
+        .join(second.drop("target_formula"), on=["row_id", "mode", "ion_formula"])
+        .with_columns(pl.lit("second_cut").alias("cut_path"))
+    )
+
+
+def enumerate_mixed_water_cuts(
+    water_rows: pl.DataFrame,
+    decomposed: pl.DataFrame,
+    components: pl.DataFrame,
+    water: pl.DataFrame,
+    matches: pl.DataFrame,
+) -> pl.DataFrame:
+    """Enumerate one water elimination and one bridge cut, in either order."""
+    water_formula = pl.lit([2, 0, 0, 1] + [0] * 8, dtype=pl.Array(pl.Int64, 12))
+    mixed = water_rows.filter(
+        (pl.col("loss_counts") - water_formula * pl.col("water_count")).arr.sum() > 0
+    )
+    if mixed.is_empty():
+        return matches
+    targets = decomposed.join(mixed.select("row_id"), on="row_id")
+    if targets.is_empty():
+        return matches
+
+    # Elimination first: only enumerate descendants of products containing the target.
+    water_first = (
+        targets.select("row_id", "smiles", "target_formula")
+        .join(water, on="smiles")
+        .with_columns(
+            (pl.col("component_formula") - pl.col("target_formula")).alias("remaining")
+        )
+        .filter(
+            (pl.col("remaining").arr.min() >= 0)
+            & (pl.col("remaining").arr.to_list().list.slice(1).list.sum() > 0)
+        )
+    )
+    if not water_first.is_empty():
+        _, descendants = enumerate_components(
+            water_first.get_column("component_smiles")
+        )
+        water_cut = (
+            water_first.select(
+                "row_id",
+                "target_formula",
+                pl.col("component_smiles").alias("intermediate_smiles"),
+                pl.col("elimination_site").alias("first_elimination_site"),
+            )
+            .join(
+                descendants.rename({"smiles": "intermediate_smiles"}),
+                on="intermediate_smiles",
+            )
+            .filter(pl.col("component_formula") == pl.col("target_formula"))
+            .drop("target_formula")
+            .join(targets, on="row_id")
+            .with_columns(
+                pl.lit("water_then_cut").alias("cut_path"),
+                pl.lit(None, dtype=pl.Int64).alias("first_bond_index"),
+                pl.lit(None, dtype=pl.List(pl.Int64)).alias("elimination_site"),
+            )
+        )
+        matches = pl.concat([matches, water_cut.select(matches.columns)]).unique()
+
+    # A single dehydration removes exactly H2O, so only this intermediate formula can match.
+    cut_first = (
+        targets.select("row_id", "smiles", "target_formula")
+        .join(components, on="smiles")
+        .filter(pl.col("component_formula") == pl.col("target_formula") + water_formula)
+    )
+    if not cut_first.is_empty():
+        from hrms_utils._internal import native_enumerate_water_losses
+
+        intermediates = cut_first.get_column("component_smiles").unique().to_list()
+        records = native_enumerate_water_losses(intermediates)
+        products = pl.DataFrame(
+            [
+                {
+                    "intermediate_smiles": parent,
+                    "component_smiles": item[0],
+                    "elimination_site": list(item[1:]),
+                }
+                for parent, items in zip(intermediates, records)
+                for item in items
+            ],
+            schema={
+                "intermediate_smiles": pl.String,
+                "component_smiles": pl.String,
+                "elimination_site": pl.List(pl.Int64),
+            },
+        )
+        if not products.is_empty():
+            unique_products = products.get_column("component_smiles").unique()
+            products = products.join(
+                pl.DataFrame(
+                    {
+                        "component_smiles": unique_products,
+                        "product_formula": smiles_to_formula(unique_products),
+                    }
+                ),
+                on="component_smiles",
+            )
+            cut_water = (
+                cut_first.select(
+                    "row_id",
+                    "target_formula",
+                    pl.col("component_smiles").alias("intermediate_smiles"),
+                    pl.col("bond_index").alias("first_bond_index"),
+                )
+                .join(products, on="intermediate_smiles")
+                .filter(pl.col("product_formula") == pl.col("target_formula"))
+                .drop("target_formula")
+                .join(targets, on="row_id")
+                .with_columns(
+                    pl.lit("cut_then_water").alias("cut_path"),
+                    pl.lit(None, dtype=pl.Int64).alias("bond_index"),
+                    pl.lit(None, dtype=pl.List(pl.Int64)).alias("bond_atom_indices"),
+                    pl.lit(None, dtype=pl.List(pl.Int64)).alias(
+                        "first_elimination_site"
+                    ),
+                )
+            )
+            matches = pl.concat([matches, cut_water.select(matches.columns)]).unique()
+    return matches
+
+
+def enumerate_water_matches(
+    working: pl.DataFrame,
+    decomposed: pl.DataFrame,
+    ion_modes: pl.DataFrame,
+    matches: pl.DataFrame,
+    components: pl.DataFrame,
+) -> pl.DataFrame:
+    """Add bounded water elimination products and their atom-level provenance."""
+    water_rows = working.filter(
+        (pl.col("recovery_status") == "eligible")
+        & (pl.col("mslevel") == 2)
+        & (pl.col("water_count") > 0)
+    )
+    if not water_rows.is_empty():
+        from hrms_utils._internal import native_enumerate_water_losses
+
+        water_parents = water_rows.get_column("smiles").drop_nulls().unique().to_list()
+        water_records = native_enumerate_water_losses(water_parents)
+        water_sites = [
+            {
+                "smiles": parent,
+                "component_smiles": item[0],
+                "elimination_site": list(item[1:]),
+            }
+            for parent, records in zip(water_parents, water_records)
+            for item in records
+        ]
+        water_schema = {
+            "smiles": pl.String,
+            "component_smiles": pl.String,
+            "elimination_site": pl.List(pl.Int64),
+        }
+        water = pl.DataFrame(water_sites, schema=water_schema)
+        if not water.is_empty():
+            water_products = water.get_column("component_smiles").unique()
+            water = water.join(
+                pl.DataFrame(
+                    {
+                        "component_smiles": water_products,
+                        "component_formula": smiles_to_formula(water_products),
+                    }
+                ),
+                on="component_smiles",
+            )
+        else:
+            water = water.with_columns(
+                pl.lit(None, dtype=pl.Array(pl.Int64, 12)).alias("component_formula")
+            )
+        matches = enumerate_mixed_water_cuts(
+            water_rows, decomposed, components, water, matches
+        )
+        if not water.is_empty():
+            water_ions = water.join(ion_modes, how="cross").with_columns(
+                (pl.col("component_formula") + pl.col("hydrogen"))
+                .cast(pl.Array(pl.Int32, 12))
+                .alias("ion_formula")
+            )
+            water_matches = (
+                decomposed.filter(pl.col("mslevel") == 2)
+                .join(water_rows.select("row_id"), on="row_id")
+                .join(water_ions, on=["smiles", "mode", "ion_formula"])
+                .with_columns(
+                    pl.lit("water_elimination").alias("cut_path"),
+                    pl.lit(None, dtype=pl.String).alias("intermediate_smiles"),
+                    pl.lit(None, dtype=pl.Int64).alias("first_bond_index"),
+                    pl.lit(None, dtype=pl.Int64).alias("bond_index"),
+                    pl.lit(None, dtype=pl.List(pl.Int64)).alias("bond_atom_indices"),
+                    pl.lit(None, dtype=pl.List(pl.Int64)).alias(
+                        "first_elimination_site"
+                    ),
+                )
+            )
+            matches = pl.concat(
+                [matches, water_matches.select(matches.columns)]
+            ).unique()
+            if water_rows.filter(pl.col("water_count") >= 2).height:
+                intermediate = (
+                    water.join(
+                        water_rows.filter(pl.col("water_count") >= 2)
+                        .select("smiles", "target_formula")
+                        .unique(),
+                        on="smiles",
+                    )
+                    .filter(
+                        (
+                            pl.col("component_formula") - pl.col("target_formula")
+                        ).arr.min()
+                        >= 0
+                    )
+                    .get_column("component_smiles")
+                    .unique()
+                    .to_list()
+                )
+                repeat_records = native_enumerate_water_losses(intermediate)
+                repeat = pl.DataFrame(
+                    [
+                        {
+                            "intermediate_smiles": parent,
+                            "component_smiles": item[0],
+                            "elimination_site": list(item[1:]),
+                        }
+                        for parent, records in zip(intermediate, repeat_records)
+                        for item in records
+                    ],
+                    schema={
+                        "intermediate_smiles": pl.String,
+                        "component_smiles": pl.String,
+                        "elimination_site": pl.List(pl.Int64),
+                    },
+                )
+                if not repeat.is_empty():
+                    products = repeat.get_column("component_smiles").unique()
+                    repeat = repeat.join(
+                        pl.DataFrame(
+                            {
+                                "component_smiles": products,
+                                "component_formula": smiles_to_formula(products),
+                            }
+                        ),
+                        on="component_smiles",
+                    )
+                    repeat = (
+                        water.rename(
+                            {
+                                "component_smiles": "intermediate_smiles",
+                                "elimination_site": "first_elimination_site",
+                            }
+                        )
+                        .select(
+                            "smiles", "intermediate_smiles", "first_elimination_site"
+                        )
+                        .join(repeat, on="intermediate_smiles")
+                        .join(ion_modes, how="cross")
+                        .with_columns(
+                            (pl.col("component_formula") + pl.col("hydrogen"))
+                            .cast(pl.Array(pl.Int32, 12))
+                            .alias("ion_formula")
+                        )
+                    )
+                    repeat_matches = (
+                        decomposed.filter(pl.col("mslevel") == 2)
+                        .join(
+                            water_rows.filter(pl.col("water_count") >= 2).select(
+                                "row_id"
+                            ),
+                            on="row_id",
+                        )
+                        .join(repeat, on=["smiles", "mode", "ion_formula"])
+                        .with_columns(
+                            pl.lit("two_water_eliminations").alias("cut_path"),
+                            pl.lit(None, dtype=pl.Int64).alias("first_bond_index"),
+                            pl.lit(None, dtype=pl.Int64).alias("bond_index"),
+                            pl.lit(None, dtype=pl.List(pl.Int64)).alias(
+                                "bond_atom_indices"
+                            ),
+                        )
+                    )
+                    matches = pl.concat(
+                        [matches, repeat_matches.select(matches.columns)]
+                    ).unique()
+    return matches
+
+
 def recover(
     spectra: pl.DataFrame, tolerance: float
 ) -> tuple[pl.DataFrame, pl.DataFrame]:
+    if "raw_charge" not in spectra.columns:
+        spectra = spectra.with_columns(
+            pl.lit(None, dtype=pl.String).alias("raw_charge")
+        )
     parents, components = enumerate_components(spectra.get_column("smiles"))
+    labels = loss_lookup(
+        spectra.filter(pl.col("mslevel") == 2).get_column("raw_precursor_type")
+    )
+    formulas = formula_lookup(
+        spectra.filter(pl.col("mslevel") == 2).get_column("molecular_formula")
+    )
     working = (
         spectra.join(parents, on="smiles", how="left")
+        .join(labels, on="raw_precursor_type", how="left")
+        .join(formulas, on="molecular_formula", how="left")
+        .with_columns(
+            pl.when(pl.col("mslevel") == 2)
+            .then(pl.col("loss_formula"))
+            .otherwise(pl.lit(None, dtype=pl.String))
+            .alias("loss_formula"),
+            pl.when(pl.col("mslevel") == 2)
+            .then(pl.col("loss_counts"))
+            .otherwise(pl.lit(None, dtype=pl.Array(pl.Int64, 12)))
+            .alias("loss_counts"),
+        )
         .with_columns(
             pl.when(pl.col("ion_mode").str.to_uppercase().is_in(["POSITIVE", "P"]))
             .then(pl.lit("P"))
@@ -143,10 +496,68 @@ def recover(
             .alias("final_energies"),
         )
         .with_columns(
+            pl.when((pl.col("mslevel") == 2) & (pl.col("label_status") == "eligible"))
+            .then(
+                pl.when(pl.col("label_mode") == "P")
+                .then(pl.lit("[M+H]+"))
+                .otherwise(pl.lit("[M-H]-"))
+            )
+            .otherwise(pl.col("precursor_type"))
+            .alias("precursor_type"),
+            (pl.col("parent_formula") - pl.col("loss_counts")).alias("target_formula"),
+        )
+        .with_columns(
             pl.when(pl.col("smiles").is_null() | (pl.col("smiles") == ""))
             .then(pl.lit("missing_smiles"))
-            .when(pl.col("parent_error").is_not_null())
+            .when(
+                pl.col("parent_error").is_not_null()
+                | pl.col("parent_formula").is_null()
+            )
             .then(pl.lit("invalid_parent"))
+            .when(
+                (pl.col("mslevel") >= 3)
+                & (
+                    pl.col("msn_precursor_mzs").is_null()
+                    | (pl.col("msn_precursor_mzs").list.len() == 0)
+                )
+            )
+            .then(pl.lit("missing_isolation_path"))
+            .when((pl.col("mslevel") == 2) & (pl.col("label_status") != "eligible"))
+            .then(pl.col("label_status"))
+            .when((pl.col("mslevel") == 2) & (pl.col("label_mode") != pl.col("mode")))
+            .then(pl.lit("unsupported_ion"))
+            .when(
+                (pl.col("mslevel") == 2)
+                & pl.col("raw_charge").is_not_null()
+                & pl.col("charge").is_null()
+            )
+            .then(pl.lit("unsupported_ion"))
+            .when(
+                (pl.col("mslevel") == 2)
+                & pl.col("charge").is_not_null()
+                & (
+                    ((pl.col("mode") == "P") & (pl.col("charge") != 1))
+                    | ((pl.col("mode") == "N") & (pl.col("charge") != -1))
+                )
+            )
+            .then(pl.lit("unsupported_ion"))
+            .when(
+                (pl.col("mslevel") == 2)
+                & pl.col("molecular_formula").is_not_null()
+                & (
+                    pl.col("metadata_formula").is_null()
+                    | (pl.col("metadata_formula") != pl.col("parent_formula"))
+                )
+            )
+            .then(pl.lit("parent_formula_mismatch"))
+            .when(
+                (pl.col("mslevel") == 2)
+                & (
+                    (pl.col("target_formula").arr.min() < 0)
+                    | (pl.col("target_formula").arr.sum() == 0)
+                )
+            )
+            .then(pl.lit("invalid_loss_formula"))
             .when(
                 pl.col("mode").is_null()
                 | ~(
@@ -183,8 +594,20 @@ def recover(
         "isolated_mz",
         "previous_mz",
         "parent_formula",
+        "target_formula",
     )
     decomposed = decompose(eligible, "isolated_mz", tolerance)
+    decomposed = decomposed.filter(
+        (pl.col("mslevel") != 2)
+        | (
+            pl.col("ion_formula").cast(pl.Array(pl.Int64, 12))
+            == pl.col("target_formula")
+            + pl.when(pl.col("mode") == "P")
+            .then(pl.lit([1] + [0] * 11))
+            .otherwise(pl.lit([-1] + [0] * 11))
+            .cast(pl.Array(pl.Int64, 12))
+        )
+    )
     ion_modes = pl.DataFrame(
         {"mode": ["P", "N"], "hydrogen": [[1] + [0] * 11, [-1] + [0] * 11]}
     ).with_columns(pl.col("hydrogen").cast(pl.Array(pl.Int64, 12)))
@@ -242,6 +665,8 @@ def recover(
     indirect = decomposed.join(
         second, on=["row_id", "mode", "ion_formula"]
     ).with_columns(pl.lit("second_cut").alias("cut_path"))
+    ms2_indirect = enumerate_second_ms2_cuts(decomposed, components)
+
     columns = [
         "row_id",
         "component_smiles",
@@ -254,9 +679,25 @@ def recover(
         "bond_index",
         "bond_atom_indices",
     ]
-    matches = pl.concat(
-        [direct.select(columns), indirect.select(columns)], how="vertical"
-    ).unique()
+    matches = (
+        pl.concat(
+            [
+                direct.select(columns),
+                indirect.select(columns),
+                ms2_indirect.select(columns),
+            ],
+            how="vertical",
+        )
+        .unique()
+        .with_columns(
+            pl.lit(None, dtype=pl.List(pl.Int64)).alias("elimination_site"),
+            pl.lit(None, dtype=pl.List(pl.Int64)).alias("first_elimination_site"),
+        )
+    )
+    matches = enumerate_water_matches(
+        working, decomposed, ion_modes, matches, components
+    )
+
     if not matches.is_empty():
         identities = native_structure_identity_lookup(
             matches.get_column("component_smiles").unique()
@@ -286,6 +727,8 @@ def recover(
                     "first_bond_index",
                     "bond_index",
                     "bond_atom_indices",
+                    "elimination_site",
+                    "first_elimination_site",
                 ).alias("cut_provenance"),
             )
             .with_row_index("candidate_id")
@@ -312,6 +755,8 @@ def recover(
                             "first_bond_index": pl.Int64,
                             "bond_index": pl.Int64,
                             "bond_atom_indices": pl.List(pl.Int64),
+                            "elimination_site": pl.List(pl.Int64),
+                            "first_elimination_site": pl.List(pl.Int64),
                         }
                     )
                 ),
