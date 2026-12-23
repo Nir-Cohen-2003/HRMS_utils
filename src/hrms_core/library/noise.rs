@@ -10,8 +10,13 @@ fn cleaned_spectrum_output(fields: &[Field]) -> PolarsResult<Field> {
     ))
 }
 
+#[cfg(feature = "python")]
 #[pyo3_polars::derive::polars_expr(output_type_func=cleaned_spectrum_output)]
 fn clean_electronic_noise(inputs: &[Series]) -> PolarsResult<Series> {
+    clean_electronic_noise_kernel(inputs)
+}
+
+fn clean_electronic_noise_kernel(inputs: &[Series]) -> PolarsResult<Series> {
     let masses = inputs[0].list()?;
     let intensities = inputs[1].list()?;
     let mut output_masses = Vec::with_capacity(masses.len());
@@ -69,12 +74,26 @@ pub fn remove_electronic_noise(
     if !schema.contains("raw_spectrum_mz") || !schema.contains("raw_spectrum_intensity") {
         return Ok(frame);
     }
-    let expression = super::annotation::plugin_expression(
-        vec![col("raw_spectrum_mz"), col("raw_spectrum_intensity")],
-        library_path,
-        "clean_electronic_noise",
-        vec![0x80, 2, b'}', b'.'],
-    );
+    let expression = if library_path.is_empty() {
+        col("raw_spectrum_mz").map_many(
+            |columns| {
+                let inputs: Vec<Series> = columns
+                    .iter()
+                    .map(|column| column.as_materialized_series().clone())
+                    .collect();
+                Ok(clean_electronic_noise_kernel(&inputs)?.into())
+            },
+            &[col("raw_spectrum_intensity")],
+            |_, fields| cleaned_spectrum_output(fields),
+        )
+    } else {
+        super::annotation::plugin_expression(
+            vec![col("raw_spectrum_mz"), col("raw_spectrum_intensity")],
+            library_path,
+            "clean_electronic_noise",
+            vec![0x80, 2, b'}', b'.'],
+        )
+    };
     Ok(frame
         .with_column(expression.alias("_cleaned_noise"))
         .with_columns([

@@ -36,7 +36,6 @@ build-backend = "maturin"
 [tool.maturin]
 module-name = "hrms_utils._internal"
 python-source = "."
-features = ["pyo3/abi3-py312"]
 bindings = "pyo3"
 exclude = ["scripts/**", "tests/**","experiments/**","docs/**","results/**","ideas/**"]
 include = ["hrms_utils/msdial_console_params_negative.txt", "hrms_utils/msdial_console_params_positive.txt"]

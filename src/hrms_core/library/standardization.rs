@@ -1,50 +1,55 @@
-use crate::chemistry::{MsReadyOutcome, PyMsReadyAudit, msready};
+use crate::chemistry::{msready, MsReadyAudit, MsReadyOutcome};
+#[cfg(feature = "python")]
+use crate::chemistry::PyMsReadyAudit;
 use polars::prelude::*;
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use pyo3_polars::PyDataFrame;
 use std::collections::HashMap;
 
 type GroupKey = (Option<String>, Option<String>);
 
+#[cfg(feature = "python")]
 #[pyfunction]
 pub(crate) fn native_standardize_structures(
     data: PyDataFrame,
     mut audit: PyRefMut<'_, PyMsReadyAudit>,
     row_offset: usize,
 ) -> PyResult<(PyDataFrame, PyDataFrame)> {
-    let frame = data.0;
+    let (standardized, failed) =
+        standardize_structures(data.0, &mut audit.audit, row_offset).map_err(super::py_error)?;
+    Ok((PyDataFrame(standardized), PyDataFrame(failed)))
+}
+
+pub fn standardize_structures(
+    frame: DataFrame,
+    audit: &mut MsReadyAudit,
+    row_offset: usize,
+) -> PolarsResult<(DataFrame, DataFrame)> {
     let base_column = frame
         .column("base_inchikey")
-        .and_then(|column| column.cast(&DataType::String))
-        .map_err(super::py_error)?;
+        .and_then(|column| column.cast(&DataType::String))?;
     let smiles_column = frame
         .column("smiles")
-        .and_then(|column| column.cast(&DataType::String))
-        .map_err(super::py_error)?;
-    let base = base_column.str().map_err(super::py_error)?;
-    let smiles = smiles_column.str().map_err(super::py_error)?;
+        .and_then(|column| column.cast(&DataType::String))?;
+    let base = base_column.str()?;
+    let smiles = smiles_column.str()?;
     let original_smiles_column = frame
         .column("_msready_original_smiles")
         .ok()
         .map(|column| column.cast(&DataType::String))
-        .transpose()
-        .map_err(super::py_error)?;
+        .transpose()?;
     let original_smiles = original_smiles_column
         .as_ref()
         .map(|column| column.str())
-        .transpose()
-        .map_err(super::py_error)?;
+        .transpose()?;
     let sources = frame
         .column("source_file")
         .ok()
         .map(|column| column.cast(&DataType::String))
-        .transpose()
-        .map_err(super::py_error)?;
-    let sources = sources
-        .as_ref()
-        .map(|column| column.str())
-        .transpose()
-        .map_err(super::py_error)?;
+        .transpose()?;
+    let sources = sources.as_ref().map(|column| column.str()).transpose()?;
     let mut group_map: HashMap<GroupKey, usize> = HashMap::new();
     let mut representatives: Vec<Option<String>> = Vec::new();
     let mut row_groups = Vec::with_capacity(frame.height());
@@ -88,7 +93,7 @@ pub(crate) fn native_standardize_structures(
                     .and_then(|source| source.get(index))
                     .map(|source| format!("library:{source}"))
                     .unwrap_or_else(|| "library".to_owned());
-                audit.audit.record(
+                audit.record(
                     &relation,
                     &(row_offset + index).to_string(),
                     original_smiles.map_or_else(|| smiles.get(index), |column| column.get(index)),
@@ -112,23 +117,15 @@ pub(crate) fn native_standardize_structures(
         }
     }
     let mask = BooleanChunked::from_slice(PlSmallStr::EMPTY, &keep);
-    let mut joined = frame.filter(&mask).map_err(super::py_error)?;
-    joined
-        .with_column(Series::new("msready_smiles".into(), output_smiles.clone()).into())
-        .map_err(super::py_error)?;
-    joined
-        .with_column(Series::new("msready_inchi".into(), output_inchi.clone()).into())
-        .map_err(super::py_error)?;
-    joined
-        .with_column(Series::new("msready_inchikey".into(), output_keys.clone()).into())
-        .map_err(super::py_error)?;
+    let mut joined = frame.filter(&mask)?;
+    joined.with_column(Series::new("msready_smiles".into(), output_smiles.clone()).into())?;
+    joined.with_column(Series::new("msready_inchi".into(), output_inchi.clone()).into())?;
+    joined.with_column(Series::new("msready_inchikey".into(), output_keys.clone()).into())?;
     let failed_mask: Vec<bool> = output_keys
         .iter()
         .map(|key| key.as_deref().is_none_or(str::is_empty))
         .collect();
-    let failed = joined
-        .filter(&BooleanChunked::from_slice(PlSmallStr::EMPTY, &failed_mask))
-        .map_err(super::py_error)?;
+    let failed = joined.filter(&BooleanChunked::from_slice(PlSmallStr::EMPTY, &failed_mask))?;
     let output_base: Vec<Option<String>> = output_keys
         .iter()
         .map(|key| {
@@ -136,18 +133,10 @@ pub(crate) fn native_standardize_structures(
                 .and_then(|key| key.split_once('-').map(|(base, _)| base.to_owned()))
         })
         .collect();
-    joined
-        .with_column(Series::new("smiles".into(), output_smiles).into())
-        .map_err(super::py_error)?;
-    joined
-        .with_column(Series::new("inchi".into(), output_inchi).into())
-        .map_err(super::py_error)?;
-    joined
-        .with_column(Series::new("inchikey".into(), output_keys).into())
-        .map_err(super::py_error)?;
-    joined
-        .with_column(Series::new("base_inchikey".into(), output_base).into())
-        .map_err(super::py_error)?;
+    joined.with_column(Series::new("smiles".into(), output_smiles).into())?;
+    joined.with_column(Series::new("inchi".into(), output_inchi).into())?;
+    joined.with_column(Series::new("inchikey".into(), output_keys).into())?;
+    joined.with_column(Series::new("base_inchikey".into(), output_base).into())?;
     let standardized = joined.drop_many(["msready_smiles", "msready_inchi", "msready_inchikey"]);
-    Ok((PyDataFrame(standardized), PyDataFrame(failed)))
+    Ok((standardized, failed))
 }

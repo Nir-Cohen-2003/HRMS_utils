@@ -1,5 +1,7 @@
 use polars::prelude::*;
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use pyo3_polars::PyLazyFrame;
 use std::path::Path;
 
@@ -94,6 +96,7 @@ pub fn enrich_with_pubchem(
         ])))
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 pub fn native_enrich_with_pubchem(
     frame: PyLazyFrame,

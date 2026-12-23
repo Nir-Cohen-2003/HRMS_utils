@@ -1,17 +1,23 @@
+#[cfg(feature = "python")]
 use crate::common::{ATOMIC_MASSES, ELEMENT_SYMBOLS, NUM_ELEMENTS};
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
 
 pub mod chemistry;
 pub mod common;
 pub mod format_readers;
+#[cfg(feature = "python")]
 pub mod io_mzml;
 pub mod library;
 pub mod mass_decomposition;
+#[cfg(feature = "python")]
 pub mod msdial;
+#[cfg(feature = "python")]
 mod python_errors;
 pub mod spectral_information;
 pub mod spectral_similarity;
 
+#[cfg(feature = "python")]
 #[pymodule]
 fn _internal(_py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;

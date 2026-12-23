@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cosmolkit::{Molecule, MsReadyParams, msready_from_smiles};
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
 use rayon::prelude::*;
 
@@ -81,6 +82,12 @@ fn formula_counts(formula: &str) -> Result<[i64; 12], String> {
         }
     }
     Ok(counts)
+}
+
+/// Obtain the supported elemental composition without generating molecular identifiers.
+pub fn smiles_formula_counts(smiles: &str) -> Option<[i64; 12]> {
+    let molecule = Molecule::from_smiles(smiles).ok()?;
+    formula_counts(&molecule.molecular_formula().ok()?).ok()
 }
 
 fn molecule_properties(molecule: &Molecule) -> Result<ChemistryProperties, String> {
@@ -248,6 +255,7 @@ impl MsReadyAudit {
     }
 }
 
+#[cfg(feature = "python")]
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(native_smiles_to_properties, module)?)?;
     module.add_function(wrap_pyfunction!(native_inchi_to_smiles, module)?)?;
@@ -280,6 +288,7 @@ type TwoBondTuple = (
     Vec<usize>,
 );
 
+#[cfg(feature = "python")]
 #[pyfunction]
 fn native_enumerate_two_bond_cleavages(
     inputs: Vec<(String, Vec<Vec<i64>>)>,
@@ -650,8 +659,53 @@ fn enumerate_two_bond_cleavages(smiles: &str, targets: &[Vec<i64>]) -> Vec<TwoBo
     results
 }
 
+/// A target-matched pair of cleavages and its atom-level provenance.
+#[derive(Clone, Debug)]
+pub struct TwoBondCleavage {
+    pub component_smiles: String,
+    pub first_bond_index: usize,
+    pub first_bond_atom_indices: Vec<usize>,
+    pub bond_index: usize,
+    pub bond_atom_indices: Vec<usize>,
+    pub cut_path: String,
+    pub retained_atom_indices: Vec<usize>,
+}
+
+/// Enumerate paired cuts for neutral product compositions in element-table order.
+pub fn enumerate_targeted_two_bond_cleavages(
+    smiles: &str,
+    targets: &[[i64; 12]],
+) -> Vec<TwoBondCleavage> {
+    let targets: Vec<Vec<i64>> = targets.iter().map(|target| target.to_vec()).collect();
+    enumerate_two_bond_cleavages(smiles, &targets)
+        .into_iter()
+        .map(|(_, component_smiles, first_bond_index, first_bond_atom_indices, bond_index, bond_atom_indices, cut_path, retained_atom_indices)| TwoBondCleavage {
+            component_smiles, first_bond_index, first_bond_atom_indices,
+            bond_index, bond_atom_indices, cut_path, retained_atom_indices,
+        })
+        .collect()
+}
+
+/// A dehydration product and the five atom indices identifying its elimination site.
+#[derive(Clone, Debug)]
+pub struct WaterLoss {
+    pub component_smiles: String,
+    pub elimination_site: [usize; 5],
+}
+
+pub fn enumerate_dehydrations(smiles: &str) -> Vec<WaterLoss> {
+    enumerate_water_losses(smiles)
+        .into_iter()
+        .map(|(component_smiles, a, b, c, d, e)| WaterLoss {
+            component_smiles,
+            elimination_site: [a, b, c, d, e],
+        })
+        .collect()
+}
+
 type WaterLossTuple = (String, usize, usize, usize, usize, usize);
 
+#[cfg(feature = "python")]
 #[pyfunction]
 fn native_enumerate_water_losses(inputs: Vec<String>) -> Vec<Vec<WaterLossTuple>> {
     inputs
@@ -968,6 +1022,7 @@ pub fn enumerate_parent_components(molecule: &Molecule) -> ParentEnumeration {
     result
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 fn native_smiles_to_properties(
     inputs: Vec<Option<String>>,
@@ -987,6 +1042,7 @@ fn native_smiles_to_properties(
         .collect()
 }
 
+#[cfg(feature = "python")]
 type ChemistryTuple = (
     String,
     Option<String>,
@@ -994,6 +1050,7 @@ type ChemistryTuple = (
     Vec<i64>,
     Option<f64>,
 );
+#[cfg(feature = "python")]
 fn properties_tuple(properties: ChemistryProperties) -> ChemistryTuple {
     (
         properties.canonical_smiles,
@@ -1004,11 +1061,13 @@ fn properties_tuple(properties: ChemistryProperties) -> ChemistryTuple {
     )
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 fn native_inchi_to_smiles(inputs: Vec<Option<String>>) -> Vec<Option<String>> {
     inchi_to_smiles(&inputs)
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 fn native_msready(
     inputs: Vec<Option<String>>,
@@ -1043,11 +1102,13 @@ fn native_msready(
         .collect()
 }
 
+#[cfg(feature = "python")]
 #[pyclass(name = "MsReadyAudit")]
 pub(crate) struct PyMsReadyAudit {
     pub(crate) audit: MsReadyAudit,
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl PyMsReadyAudit {
     #[new]
@@ -1084,7 +1145,9 @@ impl PyMsReadyAudit {
     }
 }
 
+#[cfg(feature = "python")]
 type FragmentTuple = (usize, Vec<usize>, usize, String, String, i32);
+#[cfg(feature = "python")]
 type ParentTuple = (
     Option<String>,
     Option<String>,
@@ -1095,6 +1158,7 @@ type ParentTuple = (
     Vec<FragmentTuple>,
 );
 
+#[cfg(feature = "python")]
 #[pyfunction]
 fn native_enumerate_parents(inputs: Vec<Option<String>>) -> Vec<ParentTuple> {
     inputs
@@ -1147,11 +1211,13 @@ fn native_enumerate_parents(inputs: Vec<Option<String>>) -> Vec<ParentTuple> {
         .collect()
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 fn native_cosmolkit_version() -> &'static str {
     cosmolkit::version()
 }
 
+#[cfg(feature = "python")]
 fn structure_identity_lookup(
     series: polars::prelude::Series,
 ) -> polars::prelude::PolarsResult<polars::prelude::DataFrame> {
@@ -1225,6 +1291,7 @@ fn structure_identity_lookup(
     )
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 fn native_structure_identity_lookup(
     series: pyo3_polars::PySeries,
@@ -1234,6 +1301,7 @@ fn native_structure_identity_lookup(
         .map_err(crate::python_errors::polars_error)
 }
 
+#[cfg(feature = "python")]
 fn attach_structure_identities(
     candidates: polars::prelude::DataFrame,
     library: polars::prelude::DataFrame,
@@ -1360,6 +1428,7 @@ fn attach_structure_identities(
     Ok((candidate_output, library_output))
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 fn native_attach_structure_identities(
     candidates: pyo3_polars::PyDataFrame,
@@ -1407,6 +1476,7 @@ fn cap_explicit_endpoints(
     Ok(capped)
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 fn native_sanitize_pubchem_smiles(
     series: pyo3_polars::PySeries,
@@ -1439,6 +1509,7 @@ fn native_sanitize_pubchem_smiles(
     )))
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 fn native_smiles_formula_counts(series: pyo3_polars::PySeries) -> PyResult<pyo3_polars::PySeries> {
     use polars::prelude::*;
@@ -1471,6 +1542,7 @@ fn native_smiles_formula_counts(series: pyo3_polars::PySeries) -> PyResult<pyo3_
     Ok(pyo3_polars::PySeries(output))
 }
 
+#[cfg(feature = "python")]
 fn exact_mass_from_smiles(smiles: Option<&str>) -> Option<f64> {
     let Some(smiles) = smiles else {
         return Some(-1.0);
@@ -1484,11 +1556,13 @@ fn exact_mass_from_smiles(smiles: Option<&str>) -> Option<f64> {
         .ok()
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 fn native_exact_mass(smiles: Option<&str>) -> Option<f64> {
     exact_mass_from_smiles(smiles)
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 fn native_exact_mass_batch(smiles: Vec<Option<String>>) -> Vec<Option<f64>> {
     smiles

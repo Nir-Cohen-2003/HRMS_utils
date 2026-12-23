@@ -1,26 +1,40 @@
-use super::ionization::{clean_ion_spectrum, decompose_ion, IonPolarity};
+use super::ionization::{clean_ion_spectrum, IonPolarity};
+#[cfg(feature = "python")]
+use super::ionization::decompose_ion;
+#[cfg(feature = "python")]
 use super::isotope_count_error::{
     clamp_carbon_tolerance, clamp_count_margins, deduce_isotopic_pattern_with_centers,
     validate_count_errors, TARGET_ELEMENTS,
 };
 use crate::mass_decomposition::algorithms::{
-    deduce_isotopic_pattern_inner, MassDecomposer, SpectrumDecomposer,
+    MassDecomposer, SpectrumDecomposer,
+};
+#[cfg(feature = "python")]
+use crate::mass_decomposition::algorithms::deduce_isotopic_pattern_inner;
+#[cfg(feature = "python")]
+use crate::mass_decomposition::common::{
+    default_max_bounds, default_min_bounds, DecompositionKwargs, DecompositionParams,
+    DeduceIsotopicPatternKwargs, IsotopicPatternParams, ELEMENT_SYMBOLS,
 };
 use crate::mass_decomposition::common::{
-    default_max_bounds, default_min_bounds, formula_to_string, CleanAndNormalizeSpectrumKwargs,
-    CleanedAndNormalizedSpectrumResult, DecompositionKwargs, DecompositionParams,
-    DeduceIsotopicPatternKwargs, IsotopicPatternParams, SpectrumDecompositionParams,
-    ELEMENT_SYMBOLS, NUM_ELEMENTS,
+    formula_to_string, CleanAndNormalizeSpectrumKwargs,
+    CleanedAndNormalizedSpectrumResult,
+    SpectrumDecompositionParams,
+    NUM_ELEMENTS,
 };
 use itertools::Itertools;
 use polars::datatypes::DataType;
 use polars::prelude::*;
 use polars::series::Series;
 use polars_arrow::array::Int32Array;
+#[cfg(feature = "python")]
 use polars_arrow::array::PrimitiveArray;
+#[cfg(feature = "python")]
 use pyo3_polars::derive::polars_expr;
 use rayon::prelude::*;
+#[cfg(feature = "python")]
 use std::collections::HashMap;
+#[cfg(feature = "python")]
 use std::sync::Arc; // Add to Cargo.toml if not present
 
 fn decode_polarities(inputs: &[Series], len: usize) -> PolarsResult<Vec<IonPolarity>> {
@@ -40,6 +54,7 @@ fn decode_polarities(inputs: &[Series], len: usize) -> PolarsResult<Vec<IonPolar
     if decoded.len() == 1 { Ok(vec![decoded[0]; len]) } else { Ok(decoded) }
 }
 
+#[cfg(feature = "python")]
 fn mass_decomposition_output(_fields: &[Field]) -> PolarsResult<Field> {
     let formula_field = Field::new(
         "formulas".into(),
@@ -60,6 +75,7 @@ fn mass_decomposition_output(_fields: &[Field]) -> PolarsResult<Field> {
     Ok(Field::new("mass_decomposition".into(), DataType::Struct(v)))
 }
 
+#[cfg(feature = "python")]
 #[polars_expr(output_type_func=mass_decomposition_output)]
 fn mass_decomposition(inputs: &[Series], kwargs: DecompositionKwargs) -> PolarsResult<Series> {
     let mass_series = inputs[0].rechunk();
@@ -145,6 +161,7 @@ fn mass_decomposition(inputs: &[Series], kwargs: DecompositionKwargs) -> PolarsR
     Ok(out.into_series())
 }
 
+#[cfg(feature = "python")]
 #[polars_expr(output_type_func=mass_decomposition_output)]
 fn mass_decomposition_with_bounds(
     inputs: &[Series],
@@ -290,7 +307,7 @@ fn mass_decomposition_with_bounds(
     Ok(out.into_series())
 }
 
-fn spectrum_decomposition_normalized_output(_fields: &[Field]) -> PolarsResult<Field> {
+pub(crate) fn spectrum_decomposition_normalized_output(_fields: &[Field]) -> PolarsResult<Field> {
     let formula_field = Field::new(
         "formulas".into(),
         DataType::List(Box::new(DataType::Array(
@@ -327,8 +344,16 @@ fn spectrum_decomposition_normalized_output(_fields: &[Field]) -> PolarsResult<F
     ))
 }
 
+#[cfg(feature = "python")]
 #[polars_expr(output_type_func=spectrum_decomposition_normalized_output)]
 fn spectrum_decomposition_normalized(
+    inputs: &[Series],
+    kwargs: CleanAndNormalizeSpectrumKwargs,
+) -> PolarsResult<Series> {
+    spectrum_decomposition_normalized_kernel(inputs, kwargs)
+}
+
+pub(crate) fn spectrum_decomposition_normalized_kernel(
     inputs: &[Series],
     kwargs: CleanAndNormalizeSpectrumKwargs,
 ) -> PolarsResult<Series> {
@@ -507,6 +532,7 @@ fn spectrum_decomposition_normalized(
     Ok(out.into_series())
 }
 
+#[cfg(feature = "python")]
 fn isotopic_pattern_output(_fields: &[Field]) -> PolarsResult<Field> {
     Ok(Field::new(
         "isotopic_bounds".into(),
@@ -514,6 +540,7 @@ fn isotopic_pattern_output(_fields: &[Field]) -> PolarsResult<Field> {
     ))
 }
 
+#[cfg(feature = "python")]
 fn parse_bounds(
     bounds_map: Option<&HashMap<String, i32>>,
     defaults: [i32; NUM_ELEMENTS],
@@ -532,6 +559,7 @@ fn parse_bounds(
     Ok(bounds)
 }
 
+#[cfg(feature = "python")]
 #[polars_expr(output_type_func=isotopic_pattern_output)]
 fn deduce_isotopic_pattern(
     inputs: &[Series],

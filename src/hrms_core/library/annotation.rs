@@ -83,13 +83,28 @@ pub fn annotate_spectra(
         ("dbe_mode", KeywordValue::String("half_integer")),
         ("water_absorption", KeywordValue::Boolean(true)),
     ]);
-    let plugin = plugin_expression(
-        vec![input],
-        library_path,
-        "spectrum_decomposition_normalized",
-        kwargs,
-    )
-    .alias("cleaned_normalized_spectra");
+    let plugin = if library_path.is_empty() {
+        input.map(
+            move |column| {
+                let kwargs = crate::mass_decomposition::common::CleanAndNormalizeSpectrumKwargs {
+                    raw_fragment_tolerance_ppm: Some(raw_fragment_tolerance_ppm),
+                    raw_fragment_tolerance_da: None,
+                    normalized_fragment_tolerance_ppm: Some(normalized_fragment_tolerance_ppm),
+                    normalized_fragment_tolerance_da: None,
+                    min_dbe: -0.5,
+                    max_dbe: 40.0,
+                    dbe_mode: "half_integer".to_owned(),
+                    water_absorption: true,
+                };
+                Ok(crate::mass_decomposition::polars_interface::spectrum_decomposition_normalized_kernel(
+                    &[column.as_materialized_series().clone()], kwargs,
+                )?.into())
+            },
+            |_, field| crate::mass_decomposition::polars_interface::spectrum_decomposition_normalized_output(&[field.clone()]),
+        )
+    } else {
+        plugin_expression(vec![input], library_path, "spectrum_decomposition_normalized", kwargs)
+    }.alias("cleaned_normalized_spectra");
     let fields = [
         ("normalized_masses", "cleaned_normalized_mz"),
         ("intensities", "cleaned_normalized_intensity"),
@@ -176,15 +191,26 @@ pub fn add_spectral_information_score(
     ])
     .alias("spectra_for_spectral_info");
     let score = |ignore_hydrogens: bool, name: &str| {
-        plugin_expression(
-            vec![col("spectra_for_spectral_info")],
-            library_path,
-            "tree_spectral_info_score",
-            pickle_keywords(&[
-                ("distance_metric", KeywordValue::String("l2")),
-                ("ignore_hydrogens", KeywordValue::Boolean(ignore_hydrogens)),
-            ]),
-        )
+        (if library_path.is_empty() {
+            col("spectra_for_spectral_info").map(
+                move |column| {
+                    let kwargs = crate::spectral_information::polars_interface::SpectralInfoKwargs {
+                        distance_metric: "l2".to_owned(),
+                        ignore_hydrogens,
+                    };
+                    Ok(crate::spectral_information::polars_interface::tree_spectral_info_score_kernel(
+                        &[column.as_materialized_series().clone()], kwargs,
+                    )?.into())
+                },
+                |_, field| Ok(Field::new(field.name().clone(), DataType::Float64)),
+            )
+        } else {
+            plugin_expression(
+                vec![col("spectra_for_spectral_info")], library_path, "tree_spectral_info_score",
+                pickle_keywords(&[("distance_metric", KeywordValue::String("l2")),
+                    ("ignore_hydrogens", KeywordValue::Boolean(ignore_hydrogens))]),
+            )
+        })
         .alias(name)
     };
     Ok(frame.with_column(input).with_columns([
@@ -193,9 +219,12 @@ pub fn add_spectral_information_score(
     ]))
 }
 
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use pyo3_polars::PyLazyFrame;
 
+#[cfg(feature = "python")]
 #[pyfunction]
 fn native_annotate_spectra(
     frame: PyLazyFrame,
@@ -212,18 +241,21 @@ fn native_annotate_spectra(
     .map(PyLazyFrame)
     .map_err(crate::python_errors::polars_error)
 }
+#[cfg(feature = "python")]
 #[pyfunction]
 fn native_add_precursor_type_indicators(frame: PyLazyFrame) -> PyResult<PyLazyFrame> {
     add_precursor_type_indicators(frame.0)
         .map(PyLazyFrame)
         .map_err(crate::python_errors::polars_error)
 }
+#[cfg(feature = "python")]
 #[pyfunction]
 fn native_add_molecular_ion_info(frame: PyLazyFrame, tolerance_ppm: f64) -> PyResult<PyLazyFrame> {
     add_molecular_ion_info(frame.0, tolerance_ppm)
         .map(PyLazyFrame)
         .map_err(crate::python_errors::polars_error)
 }
+#[cfg(feature = "python")]
 #[pyfunction]
 fn native_add_spectral_information_score(
     frame: PyLazyFrame,
@@ -234,6 +266,7 @@ fn native_add_spectral_information_score(
         .map_err(crate::python_errors::polars_error)
 }
 
+#[cfg(feature = "python")]
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(native_annotate_spectra, module)?)?;
     module.add_function(wrap_pyfunction!(

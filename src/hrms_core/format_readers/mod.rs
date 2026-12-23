@@ -1,7 +1,10 @@
 use polars::prelude::*;
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use pyo3_polars::PyLazyFrame;
 
+#[cfg(feature = "python")]
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(native_parse_mspec, module)?)?;
     module.add_function(wrap_pyfunction!(native_parse_mgf, module)?)?;
@@ -10,6 +13,7 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     Ok(())
 }
 
+#[cfg(feature = "python")]
 fn read_text(py: Python<'_>, path: &str) -> PyResult<String> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
@@ -48,6 +52,12 @@ fn read_text(py: Python<'_>, path: &str) -> PyResult<String> {
     }
 }
 
+fn read_native_text(path: &str) -> PolarsResult<String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| PolarsError::ComputeError(format!("{path}: {error}").into()))?;
+    Ok(text.replace("\r\n", "\n").replace('\r', "\n"))
+}
+
 fn extract(pattern: &str, name: &str) -> Expr {
     col("raw")
         .str()
@@ -73,9 +83,21 @@ fn original_ms2_provenance(level: Expr) -> Expr {
         .alias("is_recovered_ms2")
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 fn native_parse_mspec(py: Python<'_>, path: &str) -> PyResult<PyLazyFrame> {
     let contents = read_text(py, path)?;
+    Ok(PyLazyFrame(parse_mspec_contents(path, &contents).map_err(
+        |error| pyo3::exceptions::PyValueError::new_err(error.to_string()),
+    )?))
+}
+
+pub fn parse_mspec(path: &str) -> PolarsResult<LazyFrame> {
+    let contents = read_native_text(path)?;
+    parse_mspec_contents(path, &contents)
+}
+
+fn parse_mspec_contents(path: &str, contents: &str) -> PolarsResult<LazyFrame> {
     let splitter = regex::Regex::new(r"\n\s*\n").unwrap();
     let mut entries: Vec<&str> = splitter.split(&contents).collect();
     if entries.last() == Some(&"") {
@@ -101,10 +123,13 @@ fn native_parse_mspec(py: Python<'_>, path: &str) -> PyResult<PyLazyFrame> {
                     .parse::<usize>()
                     .map(|count| (index, count))
                     .map_err(|_| {
-                        pyo3::exceptions::PyValueError::new_err(format!(
-                            "{path}: record {} has an invalid declared peak count {count}",
-                            entry_index + 1
-                        ))
+                        PolarsError::ComputeError(
+                            format!(
+                                "{path}: record {} has an invalid declared peak count {count}",
+                                entry_index + 1
+                            )
+                            .into(),
+                        )
                     })
             })
             .transpose()?;
@@ -137,20 +162,19 @@ fn native_parse_mspec(py: Python<'_>, path: &str) -> PyResult<PyLazyFrame> {
         }
         if let Some((_, count)) = declaration {
             if masses.len() != count || intensities.len() != count {
-                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                return Err(PolarsError::ComputeError(format!(
                     "{path}: record {} declares {count} peaks but parsed {} masses and {} intensities",
                     entry_index + 1,
                     masses.len(),
                     intensities.len()
-                )));
+                ).into()));
             }
         }
         mass_rows.push(Some(Series::new(PlSmallStr::EMPTY, masses)));
         intensity_rows.push(Some(Series::new(PlSmallStr::EMPTY, intensities)));
     }
     let frame = df!("raw" => entries, "raw_spectrum_mz" => mass_rows, "raw_spectrum_intensity" => intensity_rows)
-        .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?
-        .lazy();
+        ?.lazy();
     let mut expressions = vec![
         extract(r"(?mi)^\s*COMPOUND_?NAME:\s*(.+)", "_compound_name"),
         extract(r"(?mi)^\s*Name:\s*(.+)", "_name"),
@@ -374,7 +398,7 @@ fn native_parse_mspec(py: Python<'_>, path: &str) -> PyResult<PyLazyFrame> {
             "_name",
             "_title",
         ]));
-    Ok(PyLazyFrame(frame))
+    Ok(frame)
 }
 
 const MGF_KEYS: &[(&str, &str)] = &[
@@ -440,10 +464,36 @@ const MGF_KEYS: &[(&str, &str)] = &[
     ),
 ];
 
+#[cfg(feature = "python")]
 #[pyfunction]
 fn native_parse_mgf(py: Python<'_>, path: &str, includes_msn: bool) -> PyResult<PyLazyFrame> {
-    use pyo3::exceptions::PyValueError;
     let contents = read_text(py, path)?;
+    if !contents.contains("BEGIN IONS") || !contents.contains("END IONS") {
+        let exception = py
+            .import("polars.exceptions")?
+            .getattr("InvalidOperationError")?
+            .call1(("expected String type, got: null",))?;
+        return Err(PyErr::from_value(exception));
+    }
+    match parse_mgf_contents(path, includes_msn, &contents) {
+        Ok(frame) => Ok(PyLazyFrame(frame)),
+        Err(PolarsError::InvalidOperation(_)) => {
+            let exception = py
+                .import("polars.exceptions")?
+                .getattr("InvalidOperationError")?
+                .call1(("expected String type, got: null",))?;
+            Err(PyErr::from_value(exception))
+        }
+        Err(error) => Err(pyo3::exceptions::PyValueError::new_err(error.to_string())),
+    }
+}
+
+pub fn parse_mgf(path: &str, includes_msn: bool) -> PolarsResult<LazyFrame> {
+    let contents = read_native_text(path)?;
+    parse_mgf_contents(path, includes_msn, &contents)
+}
+
+fn parse_mgf_contents(path: &str, includes_msn: bool, contents: &str) -> PolarsResult<LazyFrame> {
     let includes_msn = includes_msn
         || regex::Regex::new(r"(?mi)^[ \t]*MSn_precursor_mzs[ \t]*=")
             .unwrap()
@@ -454,11 +504,9 @@ fn native_parse_mgf(py: Python<'_>, path: &str, includes_msn: bool) -> PyResult<
         .map(|capture| capture.get(1).unwrap().as_str())
         .collect();
     if entries.is_empty() {
-        let exception = py
-            .import("polars.exceptions")?
-            .getattr("InvalidOperationError")?
-            .call1(("expected String type, got: null",))?;
-        return Err(PyErr::from_value(exception));
+        return Err(PolarsError::InvalidOperation(
+            "expected String type, got: null".into(),
+        ));
     }
     let mut groups: Vec<(&str, Vec<&str>)> = Vec::new();
     for &(key, name) in MGF_KEYS {
@@ -490,7 +538,7 @@ fn native_parse_mgf(py: Python<'_>, path: &str, includes_msn: bool) -> PyResult<
                     }
                 }
                 if count > 0 {
-                    return Err(PyValueError::new_err(format!(
+                    return Err(PolarsError::ComputeError(format!(
                         "Mismatch in file {path}: keys '{}' and '{}' both map to '{}' but have different values in {count} entries. Example mismatch: '{}'='{}', '{}'='{}'",
                         keys[first],
                         keys[second],
@@ -499,14 +547,12 @@ fn native_parse_mgf(py: Python<'_>, path: &str, includes_msn: bool) -> PyResult<
                         example.0,
                         keys[second],
                         example.1
-                    )));
+                    ).into()));
                 }
             }
         }
     }
-    let frame = df!("entry" => entries)
-        .map_err(|error| PyValueError::new_err(error.to_string()))?
-        .lazy();
+    let frame = df!("entry" => entries)?.lazy();
     let mut raw: Vec<Expr> = MGF_KEYS
         .iter()
         .map(|(key, _)| {
@@ -754,9 +800,10 @@ fn native_parse_mgf(py: Python<'_>, path: &str, includes_msn: bool) -> PyResult<
             .otherwise(col("precursor_mz"))
             .alias("precursor_mz")]);
     }
-    Ok(PyLazyFrame(frame))
+    Ok(frame)
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 fn native_split_mspec_entries(contents: &str) -> Vec<String> {
     let splitter = regex::Regex::new(r"\n\s*\n").unwrap();
@@ -767,6 +814,7 @@ fn native_split_mspec_entries(contents: &str) -> Vec<String> {
     entries
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 fn native_read_all_ms2_files(
     py: Python<'_>,

@@ -1,29 +1,28 @@
-use crate::chemistry::{ChemistryOutcome, inchi_to_smiles, smiles_to_properties};
+use crate::chemistry::{inchi_to_smiles, smiles_to_properties, ChemistryOutcome};
 use polars::prelude::*;
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use pyo3_polars::PyLazyFrame;
 use std::collections::HashMap;
 
+#[cfg(feature = "python")]
 #[pyfunction]
 pub fn native_fill_missing_inchikeys(frame: PyLazyFrame) -> PyResult<PyLazyFrame> {
-    let original = frame.0;
-    let mut data = original.clone().collect().map_err(super::py_error)?;
-    let keys = data
-        .column("inchikey")
-        .and_then(|column| column.str())
-        .map_err(super::py_error)?;
-    let inchis = data
-        .column("inchi")
-        .and_then(|column| column.str())
-        .map_err(super::py_error)?;
-    let smiles = data
-        .column("smiles")
-        .and_then(|column| column.str())
-        .map_err(super::py_error)?;
+    Ok(PyLazyFrame(
+        fill_missing_inchikeys(frame.0).map_err(super::py_error)?,
+    ))
+}
+
+pub fn fill_missing_inchikeys(original: LazyFrame) -> PolarsResult<LazyFrame> {
+    let mut data = original.clone().collect()?;
+    let keys = data.column("inchikey").and_then(|column| column.str())?;
+    let inchis = data.column("inchi").and_then(|column| column.str())?;
+    let smiles = data.column("smiles").and_then(|column| column.str())?;
     if !(0..data.height()).any(|index| {
         keys.get(index).is_none() && (inchis.get(index).is_some() || smiles.get(index).is_some())
     }) {
-        return Ok(PyLazyFrame(original));
+        return Ok(original);
     }
     let inchi_inputs: Vec<Option<String>> = (0..data.height())
         .map(|index| {
@@ -85,9 +84,7 @@ pub fn native_fill_missing_inchikeys(frame: PyLazyFrame) -> PyResult<PyLazyFrame
             }
         })
         .collect();
-    data.with_column(Series::new("smiles".into(), new_smiles).into())
-        .map_err(super::py_error)?;
-    data.with_column(Series::new("inchikey".into(), new_keys).into())
-        .map_err(super::py_error)?;
-    Ok(PyLazyFrame(data.lazy()))
+    data.with_column(Series::new("smiles".into(), new_smiles).into())?;
+    data.with_column(Series::new("inchikey".into(), new_keys).into())?;
+    Ok(data.lazy())
 }

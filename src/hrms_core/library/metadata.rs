@@ -196,9 +196,12 @@ pub fn fill_missing_mslevel(mut frame: LazyFrame) -> PolarsResult<LazyFrame> {
     Ok(frame.with_column(expression.alias("mslevel")))
 }
 
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use pyo3_polars::PyLazyFrame;
 
+#[cfg(feature = "python")]
 macro_rules! metadata_binding {
     ($binding:ident, $implementation:ident) => {
         #[pyfunction]
@@ -209,20 +212,28 @@ macro_rules! metadata_binding {
         }
     };
 }
+#[cfg(feature = "python")]
 metadata_binding!(native_select_output_columns, select_output_columns);
+#[cfg(feature = "python")]
 metadata_binding!(native_filter_invalid_entries, filter_invalid_entries);
+#[cfg(feature = "python")]
 metadata_binding!(native_add_base_inchikey, add_base_inchikey);
+#[cfg(feature = "python")]
 metadata_binding!(native_normalize_ion_mode, normalize_ion_mode);
+#[cfg(feature = "python")]
 metadata_binding!(
     native_normalize_precursor_type_strings,
     normalize_precursor_type_strings
 );
+#[cfg(feature = "python")]
 metadata_binding!(
     native_annotate_and_filter_metadata,
     annotate_and_filter_metadata
 );
+#[cfg(feature = "python")]
 metadata_binding!(native_fill_missing_mslevel, fill_missing_mslevel);
 
+#[cfg(feature = "python")]
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(native_select_output_columns, module)?)?;
     module.add_function(wrap_pyfunction!(native_filter_invalid_entries, module)?)?;

@@ -77,8 +77,15 @@ fn formula_output(
     ))
 }
 
+#[cfg(feature = "python")]
 #[pyo3_polars::derive::polars_expr(output_type_func=formula_output)]
 fn formula_adduct_array(
+    inputs: &[polars::prelude::Series],
+) -> polars::prelude::PolarsResult<polars::prelude::Series> {
+    formula_adduct_kernel(inputs)
+}
+
+fn formula_adduct_kernel(
     inputs: &[polars::prelude::Series],
 ) -> polars::prelude::PolarsResult<polars::prelude::Series> {
     use polars::prelude::*;
@@ -95,6 +102,7 @@ fn formula_adduct_array(
         .cast(&DataType::Array(Box::new(DataType::Int64), NUM_ELEMENTS))
 }
 
+#[cfg(feature = "python")]
 #[pyo3::pyfunction]
 pub fn native_formula_adduct_counts(formula: &str) -> pyo3::PyResult<Vec<i64>> {
     formula_adduct_counts(formula)
@@ -102,6 +110,7 @@ pub fn native_formula_adduct_counts(formula: &str) -> pyo3::PyResult<Vec<i64>> {
         .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))
 }
 
+#[cfg(feature = "python")]
 #[pyo3::pyfunction]
 pub fn native_clean_formula_counts(formula: &str) -> pyo3::PyResult<Vec<i64>> {
     clean_formula_counts(formula)
@@ -109,8 +118,15 @@ pub fn native_clean_formula_counts(formula: &str) -> pyo3::PyResult<Vec<i64>> {
         .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))
 }
 
+#[cfg(feature = "python")]
 #[pyo3_polars::derive::polars_expr(output_type_func=formula_output)]
 fn legacy_formula_array(
+    inputs: &[polars::prelude::Series],
+) -> polars::prelude::PolarsResult<polars::prelude::Series> {
+    legacy_formula_kernel(inputs)
+}
+
+fn legacy_formula_kernel(
     inputs: &[polars::prelude::Series],
 ) -> polars::prelude::PolarsResult<polars::prelude::Series> {
     use polars::prelude::*;
@@ -146,6 +162,7 @@ fn legacy_formula_array(
         .cast(&DataType::Array(Box::new(DataType::Int64), NUM_ELEMENTS))
 }
 
+#[cfg(feature = "python")]
 #[pyo3::pyfunction]
 pub fn native_compute_precursor_formula(
     frame: pyo3_polars::PyLazyFrame,
@@ -153,16 +170,71 @@ pub fn native_compute_precursor_formula(
     negative_decoding: Vec<(String, String)>,
     positive_decoding: Vec<(String, String)>,
 ) -> pyo3::PyResult<pyo3_polars::PyLazyFrame> {
-    use polars::prelude::*;
-    let mut frame = frame.0;
-    let schema = frame.collect_schema().map_err(super::py_error)?;
-    if !schema.contains("molecular_formula_array") {
-        let formula = super::annotation::plugin_expression(
-            vec![col("molecular_formula")],
+    compute_precursor_formula_with_decoding(
+        frame.0,
+        library_path,
+        negative_decoding,
+        positive_decoding,
+    )
+    .map(pyo3_polars::PyLazyFrame)
+    .map_err(|error| match &error {
+        polars::prelude::PolarsError::ComputeError(message)
+            if message.to_string() == "Molecular formula missing for entry with InChIKey." =>
+        {
+            pyo3::exceptions::PyNotImplementedError::new_err(message.to_string())
+        }
+        _ => super::py_error(error),
+    })
+}
+
+pub fn compute_precursor_formula(
+    frame: polars::prelude::LazyFrame,
+) -> polars::prelude::PolarsResult<polars::prelude::LazyFrame> {
+    compute_precursor_formula_with_decoding(frame, "", vec![("FA".into(), "CHO2".into())], vec![])
+}
+
+fn formula_expression(
+    input: polars::prelude::Expr,
+    library_path: &str,
+    legacy: bool,
+) -> polars::prelude::Expr {
+    if library_path.is_empty() {
+        input.map(
+            move |column| {
+                let input = [column.as_materialized_series().clone()];
+                let result = if legacy {
+                    legacy_formula_kernel(&input)
+                } else {
+                    formula_adduct_kernel(&input)
+                }?;
+                Ok(result.into())
+            },
+            |_, field| formula_output(&[field.clone()]),
+        )
+    } else {
+        super::annotation::plugin_expression(
+            vec![input],
             library_path,
-            "legacy_formula_array",
+            if legacy {
+                "legacy_formula_array"
+            } else {
+                "formula_adduct_array"
+            },
             vec![0x80, 2, b'}', b'.'],
-        );
+        )
+    }
+}
+
+fn compute_precursor_formula_with_decoding(
+    mut frame: polars::prelude::LazyFrame,
+    library_path: &str,
+    negative_decoding: Vec<(String, String)>,
+    positive_decoding: Vec<(String, String)>,
+) -> polars::prelude::PolarsResult<polars::prelude::LazyFrame> {
+    use polars::prelude::*;
+    let schema = frame.collect_schema()?;
+    if !schema.contains("molecular_formula_array") {
+        let formula = formula_expression(col("molecular_formula"), library_path, true);
         let drop_names: Vec<PlSmallStr> = ELEMENT_SYMBOLS
             .iter()
             .filter(|name| schema.contains(**name))
@@ -198,12 +270,9 @@ pub fn native_compute_precursor_formula(
                 .and(col("inchikey").is_not_null()),
         )
         .limit(1)
-        .collect()
-        .map_err(super::py_error)?;
+        .collect()?;
     if missing.height() > 0 {
-        return Err(pyo3::exceptions::PyNotImplementedError::new_err(
-            "Molecular formula missing for entry with InChIKey.",
-        ));
+        polars_bail!(ComputeError: "Molecular formula missing for entry with InChIKey.");
     }
     for (table, positive) in [(negative_decoding, false), (positive_decoding, true)] {
         if table.is_empty() {
@@ -225,17 +294,10 @@ pub fn native_compute_precursor_formula(
                 .alias("precursor_formula"),
         );
     }
-    let formula = super::annotation::plugin_expression(
-        vec![col("precursor_formula")],
-        library_path,
-        "formula_adduct_array",
-        vec![0x80, 2, b'}', b'.'],
-    );
-    Ok(pyo3_polars::PyLazyFrame(
-        frame.with_column(
-            formula
-                .cast(DataType::Array(Box::new(DataType::Int32), NUM_ELEMENTS))
-                .alias("precursor_formula_array"),
-        ),
+    let formula = formula_expression(col("precursor_formula"), library_path, false);
+    Ok(frame.with_column(
+        formula
+            .cast(DataType::Array(Box::new(DataType::Int32), NUM_ELEMENTS))
+            .alias("precursor_formula_array"),
     ))
 }

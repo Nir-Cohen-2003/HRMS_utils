@@ -11,13 +11,17 @@ pub mod metadata;
 pub mod staging;
 pub mod standardization;
 
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use pyo3_polars::PyLazyFrame;
 
+#[cfg(feature = "python")]
 fn py_error(error: polars::prelude::PolarsError) -> PyErr {
     crate::python_errors::polars_error(error)
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 fn native_normalize_library_plan(frame: PyLazyFrame, library_path: &str) -> PyResult<PyLazyFrame> {
     let frame = metadata::add_base_inchikey(frame.0).map_err(py_error)?;
@@ -32,6 +36,7 @@ fn native_normalize_library_plan(frame: PyLazyFrame, library_path: &str) -> PyRe
     ))
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 fn native_extract_collision_energy(
     frame: PyLazyFrame,
@@ -42,6 +47,7 @@ fn native_extract_collision_energy(
     ))
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 fn native_remove_electronic_noise(frame: PyLazyFrame, library_path: &str) -> PyResult<PyLazyFrame> {
     Ok(PyLazyFrame(
@@ -49,6 +55,7 @@ fn native_remove_electronic_noise(frame: PyLazyFrame, library_path: &str) -> PyR
     ))
 }
 
+#[cfg(feature = "python")]
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(native_normalize_library_plan, module)?)?;
     module.add_function(wrap_pyfunction!(native_process_library_batch, module)?)?;
@@ -58,6 +65,7 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     Ok(())
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 fn native_annotate_library_plan(
     frame: PyLazyFrame,
@@ -75,6 +83,7 @@ fn native_annotate_library_plan(
     Ok(PyLazyFrame(frame))
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 fn native_process_library_batch(
     data: pyo3_polars::PyDataFrame,

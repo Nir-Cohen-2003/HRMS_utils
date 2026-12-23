@@ -1,6 +1,7 @@
 use super::algorithms::*;
 use super::common::*;
 use polars::prelude::*;
+#[cfg(feature = "python")]
 use pyo3_polars::derive::polars_expr;
 use rayon::prelude::*;
 
@@ -16,6 +17,7 @@ pub struct SimilarityKwargs {
     pub(crate) permissive: Option<bool>,
 }
 
+#[cfg(feature = "python")]
 #[polars_expr(output_type=Float64)]
 pub fn calculate_similarity_struct(
     inputs: &[Series],
@@ -122,6 +124,7 @@ pub fn calculate_similarity_struct(
     Ok(out.into_series())
 }
 
+#[cfg(feature = "python")]
 #[polars_expr(output_type=Float64)]
 pub fn cosine_similarity_struct(
     inputs: &[Series],
@@ -130,6 +133,7 @@ pub fn cosine_similarity_struct(
     cosine_similarity_kernel(inputs, kwargs)
 }
 
+#[cfg(feature = "python")]
 pub(crate) fn cosine_similarity_kernel(inputs: &[Series], kwargs: SimilarityKwargs) -> PolarsResult<Series> {
     let struct_series = &inputs[0];
     let ca: &StructChunked = struct_series.struct_()?;
@@ -236,6 +240,7 @@ pub(crate) fn cosine_similarity_kernel(inputs: &[Series], kwargs: SimilarityKwar
     Ok(out.into_series())
 }
 
+#[cfg(feature = "python")]
 #[polars_expr(output_type=Float64)]
 pub fn explained_intensity_struct(
     inputs: &[Series],

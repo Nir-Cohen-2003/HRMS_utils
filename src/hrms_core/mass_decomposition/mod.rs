@@ -3,5 +3,6 @@ pub mod common;
 pub mod polars_interface;
 mod precomputed;
 
+#[cfg(feature = "python")]
 mod isotope_count_error;
-mod ionization;
+pub(crate) mod ionization;

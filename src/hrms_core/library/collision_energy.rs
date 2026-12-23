@@ -112,6 +112,7 @@ pub fn parse_collision_energy(
     Ok(result)
 }
 
+#[cfg(feature = "python")]
 #[pyo3::pyfunction]
 pub fn native_parse_collision_energy(
     raw: Option<&str>,
@@ -139,6 +140,7 @@ fn collision_energy_output(
     ))
 }
 
+#[cfg(feature = "python")]
 #[pyo3_polars::derive::polars_expr(output_type_func=collision_energy_output)]
 fn collision_energy_parse(
     inputs: &[polars::prelude::Series],
@@ -196,12 +198,26 @@ pub fn extract_collision_energy(
         } else {
             lit(false)
         };
-        let parsed = super::annotation::plugin_expression(
-            vec![col("collision_energy_raw"), orbitrap],
-            library_path,
-            "collision_energy_parse",
-            vec![0x80, 2, b'}', b'.'],
-        );
+        let parsed = if library_path.is_empty() {
+            col("collision_energy_raw").map_many(
+                |columns| {
+                    let inputs: Vec<Series> = columns
+                        .iter()
+                        .map(|column| column.as_materialized_series().clone())
+                        .collect();
+                    Ok(collision_energy_kernel(&inputs)?.into())
+                },
+                &[orbitrap],
+                |_, fields| collision_energy_output(fields),
+            )
+        } else {
+            super::annotation::plugin_expression(
+                vec![col("collision_energy_raw"), orbitrap],
+                library_path,
+                "collision_energy_parse",
+                vec![0x80, 2, b'}', b'.'],
+            )
+        };
         frame = frame.with_column(parsed.alias("_energy_parsed"));
         frame = frame
             .with_columns([
@@ -276,6 +292,7 @@ pub fn extract_collision_energy(
     ]))
 }
 
+#[cfg(feature = "python")]
 #[pyo3::pyfunction]
 pub fn native_parse_collision_energy_series(
     series: pyo3_polars::PySeries,

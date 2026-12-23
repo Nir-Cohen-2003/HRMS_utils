@@ -1,7 +1,9 @@
-use crate::chemistry::{ChemistryOutcome, smiles_to_properties};
+use crate::chemistry::{smiles_to_properties, ChemistryOutcome};
 use crate::common::{ATOMIC_MASSES, ELEMENT_SYMBOLS, NUM_ELEMENTS};
 use polars::prelude::*;
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use pyo3_polars::PyDataFrame;
 
 fn formula_string(counts: &[i64; NUM_ELEMENTS]) -> String {
@@ -26,37 +28,41 @@ fn formula_string(counts: &[i64; NUM_ELEMENTS]) -> String {
     result
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 pub fn native_infer_formulas(
     data: PyDataFrame,
     tolerance_ppm: f64,
 ) -> PyResult<(PyDataFrame, usize, usize)> {
-    let mut frame = data.0;
+    let (frame, filled, inferred) =
+        infer_formulas(data.0, tolerance_ppm).map_err(super::py_error)?;
+    Ok((PyDataFrame(frame), filled, inferred))
+}
+
+pub fn infer_formulas(
+    mut frame: DataFrame,
+    tolerance_ppm: f64,
+) -> PolarsResult<(DataFrame, usize, usize)> {
     let smiles_series = frame
         .column("smiles")
-        .and_then(|column| column.cast(&DataType::String))
-        .map_err(super::py_error)?;
+        .and_then(|column| column.cast(&DataType::String))?;
     let formula_series = frame
         .column("molecular_formula")
-        .and_then(|column| column.cast(&DataType::String))
-        .map_err(super::py_error)?;
+        .and_then(|column| column.cast(&DataType::String))?;
     let precursor_series = frame
         .column("precursor_type")
-        .and_then(|column| column.cast(&DataType::String))
-        .map_err(super::py_error)?;
+        .and_then(|column| column.cast(&DataType::String))?;
     let mode_series = frame
         .column("ion_mode")
-        .and_then(|column| column.cast(&DataType::String))
-        .map_err(super::py_error)?;
+        .and_then(|column| column.cast(&DataType::String))?;
     let mz_series = frame
         .column("precursor_mz")
-        .and_then(|column| column.cast(&DataType::Float64))
-        .map_err(super::py_error)?;
-    let smiles = smiles_series.str().map_err(super::py_error)?;
-    let formulas = formula_series.str().map_err(super::py_error)?;
-    let precursors = precursor_series.str().map_err(super::py_error)?;
-    let modes = mode_series.str().map_err(super::py_error)?;
-    let masses = mz_series.f64().map_err(super::py_error)?;
+        .and_then(|column| column.cast(&DataType::Float64))?;
+    let smiles = smiles_series.str()?;
+    let formulas = formula_series.str()?;
+    let precursors = precursor_series.str()?;
+    let modes = mode_series.str()?;
+    let masses = mz_series.f64()?;
     let indices: Vec<usize> = (0..frame.height())
         .filter(|index| {
             smiles.get(*index).is_some_and(|value| !value.is_empty())
@@ -66,7 +72,7 @@ pub fn native_infer_formulas(
         })
         .collect();
     if indices.is_empty() {
-        return Ok((PyDataFrame(frame), 0, 0));
+        return Ok((frame, 0, 0));
     }
     let inputs: Vec<Option<String>> = indices
         .iter()
@@ -85,10 +91,8 @@ pub fn native_infer_formulas(
     let mut output_exact = if has_exact_mass {
         frame
             .column("exact_mass")
-            .and_then(|column| column.cast(&DataType::Float64))
-            .map_err(super::py_error)?
-            .f64()
-            .map_err(super::py_error)?
+            .and_then(|column| column.cast(&DataType::Float64))?
+            .f64()?
             .iter()
             .collect::<Vec<_>>()
     } else {
@@ -145,16 +149,10 @@ pub fn native_infer_formulas(
             }
         }
     }
-    frame
-        .with_column(Series::new("molecular_formula".into(), output_formulas).into())
-        .map_err(super::py_error)?;
-    frame
-        .with_column(Series::new("precursor_type".into(), output_precursors).into())
-        .map_err(super::py_error)?;
+    frame.with_column(Series::new("molecular_formula".into(), output_formulas).into())?;
+    frame.with_column(Series::new("precursor_type".into(), output_precursors).into())?;
     if has_exact_mass {
-        frame
-            .with_column(Series::new("exact_mass".into(), output_exact).into())
-            .map_err(super::py_error)?;
+        frame.with_column(Series::new("exact_mass".into(), output_exact).into())?;
     }
-    Ok((PyDataFrame(frame), filled, inferred))
+    Ok((frame, filled, inferred))
 }

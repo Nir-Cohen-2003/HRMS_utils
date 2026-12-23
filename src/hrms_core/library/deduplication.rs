@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+#[cfg(feature = "python")]
 use crate::python_errors::polars_error;
 use crate::spectral_similarity::polars_interface::{SimilarityKwargs, explained_intensity_kernel};
 use polars::frame::PivotColumnNaming;
@@ -298,6 +299,7 @@ pub(crate) fn deduplicate_spectra(
     Ok((result, std::mem::take(&mut guard.0), logs))
 }
 
+#[cfg(feature = "python")]
 pub(crate) fn register(module: &pyo3::Bound<'_, pyo3::types::PyModule>) -> pyo3::PyResult<()> {
     use pyo3::prelude::*;
     module.add_function(wrap_pyfunction!(native_deduplicate_spectra, module)?)?;
@@ -305,6 +307,7 @@ pub(crate) fn register(module: &pyo3::Bound<'_, pyo3::types::PyModule>) -> pyo3:
     Ok(())
 }
 
+#[cfg(feature = "python")]
 #[pyo3::pyfunction]
 fn native_deduplicate_spectra(
     frame: pyo3_polars::PyLazyFrame,
@@ -333,6 +336,7 @@ fn native_deduplicate_spectra(
     ))
 }
 
+#[cfg(feature = "python")]
 #[pyo3::pyfunction]
 fn native_deduplicate_parquet(
     input_path: &str,

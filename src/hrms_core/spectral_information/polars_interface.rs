@@ -1,9 +1,12 @@
 use polars::prelude::*;
+#[cfg(feature = "python")]
 use pyo3_polars::derive::polars_expr;
 use rayon::prelude::*;
 use serde::Deserialize;
 
-use super::algorithms::{calculate_score_for_spectrum, calculate_score_per_fragment};
+use super::algorithms::calculate_score_for_spectrum;
+#[cfg(feature = "python")]
+use super::algorithms::calculate_score_per_fragment;
 use crate::common::NUM_ELEMENTS;
 
 #[derive(Deserialize, Debug)]
@@ -12,8 +15,16 @@ pub struct SpectralInfoKwargs {
     pub ignore_hydrogens: bool,
 }
 
+#[cfg(feature = "python")]
 #[polars_expr(output_type=Float64)]
 pub fn tree_spectral_info_score(
+    inputs: &[Series],
+    kwargs: SpectralInfoKwargs,
+) -> PolarsResult<Series> {
+    tree_spectral_info_score_kernel(inputs, kwargs)
+}
+
+pub(crate) fn tree_spectral_info_score_kernel(
     inputs: &[Series],
     kwargs: SpectralInfoKwargs,
 ) -> PolarsResult<Series> {
@@ -73,6 +84,7 @@ pub fn tree_spectral_info_score(
     Ok(score_series)
 }
 
+#[cfg(feature = "python")]
 fn list_float_output_type(_: &[Field]) -> PolarsResult<Field> {
     Ok(Field::new(
         "score_per_fragment".into(),
@@ -80,6 +92,7 @@ fn list_float_output_type(_: &[Field]) -> PolarsResult<Field> {
     ))
 }
 
+#[cfg(feature = "python")]
 #[polars_expr(output_type_func=list_float_output_type)]
 pub fn tree_spectral_info_score_per_fragment(
     inputs: &[Series],
