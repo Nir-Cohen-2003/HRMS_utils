@@ -81,7 +81,7 @@ def test_pubchem_fill_missing_only_default(tmp_path: Path) -> None:
 
     df = process_spectral_library(
         files=[msp, msp_missing],
-        pubchem_path=pubchem,
+        structure_list=pubchem,
         deduplicate=False,
         min_explained_intensity=0.0,
     ).collect()
@@ -122,8 +122,8 @@ def test_pubchem_enrich_all_overrides_existing(tmp_path: Path) -> None:
 
     df = process_spectral_library(
         files=[msp],
-        pubchem_path=pubchem,
-        pubchem_fill_missing_only=False,
+        structure_list=pubchem,
+        enrich_all_structures=True,
         deduplicate=False,
         min_explained_intensity=0.0,
     ).collect()

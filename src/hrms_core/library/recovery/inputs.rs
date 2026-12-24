@@ -1,5 +1,5 @@
 use std::collections::{BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::LazyLock;
 
 use polars::prelude::*;
@@ -127,30 +127,27 @@ fn valid_path(path: &str, precursor: &str, level: i64, mode: &str, charge: Optio
     }
 }
 
-fn connectivity(key: &str) -> Option<&str> {
+pub(super) fn connectivity(key: &str) -> Option<&str> {
     let bytes = key.as_bytes();
-    if bytes.len() != 27
-        || bytes[14] != b'-'
-        || bytes[25] != b'-'
-        || bytes
-            .iter()
-            .enumerate()
-            .any(|(index, byte)| index != 14 && index != 25 && !byte.is_ascii_uppercase())
-    {
+    if bytes.len() != 14 && (bytes.len() != 27 || bytes[14] != b'-' || bytes[25] != b'-') {
+        return None;
+    }
+    if !bytes[..14].iter().all(u8::is_ascii_uppercase) {
         return None;
     }
     Some(&key[..14])
 }
 
 /// Preserve source rows and parent evidence while normalizing recovery inputs.
-pub(super) fn prepare_input(input: &DataFrame, structures: &[PathBuf]) -> PolarsResult<DataFrame> {
+pub(super) fn prepare_input(
+    input: &DataFrame,
+    structure_list: Option<&Path>,
+) -> PolarsResult<DataFrame> {
     let mut frame = input.clone();
     let height = frame.height();
     let prepared_input =
         frame.column("explained_intensity").is_ok() && frame.column("base_inchikey").is_ok();
     let original_smiles = string_values(&frame, "raw_smiles")?;
-    let prepared_keys = string_values(&frame, "inchikey")?;
-    let original_parent_keys = string_values(&frame, "msn_parent_inchikey")?;
     let raw_smiles = original_smiles
         .iter()
         .cloned()
@@ -166,7 +163,8 @@ pub(super) fn prepare_input(input: &DataFrame, structures: &[PathBuf]) -> Polars
         .into_iter()
         .zip(string_values(&frame, "msn_parent_inchikey")?)
         .zip(string_values(&frame, "inchikey")?)
-        .map(|((existing, msn), key)| existing.or(msn).or(key))
+        .zip(string_values(&frame, "base_inchikey")?)
+        .map(|(((existing, msn), key), base)| existing.or(msn).or(key).or(base))
         .collect::<Vec<_>>();
     let raw_charges = string_values(&frame, "raw_charge")?
         .into_iter()
@@ -226,7 +224,11 @@ pub(super) fn prepare_input(input: &DataFrame, structures: &[PathBuf]) -> Polars
             None
         })
         .collect::<Vec<_>>();
-    let unique_keys: BTreeSet<String> = parent_keys.iter().flatten().cloned().collect();
+    let unique_keys: BTreeSet<String> = parent_keys
+        .iter()
+        .flatten()
+        .filter_map(|key| connectivity(key).map(str::to_owned))
+        .collect();
     let key_frame = DataFrame::new(
         unique_keys.len(),
         vec![
@@ -238,27 +240,16 @@ pub(super) fn prepare_input(input: &DataFrame, structures: &[PathBuf]) -> Polars
         ],
     )?;
     let mut candidates: HashMap<String, BTreeSet<String>> = HashMap::new();
-    for path in structures {
-        let mut scan =
-            LazyFrame::scan_parquet(PlRefPath::try_from_path(path)?, ScanArgsParquet::default())?;
-        let schema = scan.collect_schema()?;
-        let key = ["InChIKey", "inchikey"]
-            .into_iter()
-            .find(|name| schema.contains(name))
-            .ok_or_else(
-                || polars_err!(ComputeError: "{}: expected InChIKey column", path.display()),
-            )?;
-        let smiles = ["SMILES", "smiles", "CanonicalSMILES"]
-            .into_iter()
-            .find(|name| schema.contains(name))
-            .ok_or_else(
-                || polars_err!(ComputeError: "{}: expected SMILES column", path.display()),
-            )?;
-        let matches = scan
-            .select([
-                col(key).cast(DataType::String).alias("parent_inchikey"),
-                col(smiles).cast(DataType::String).alias("candidate_smiles"),
-            ])
+    if let Some(path) = structure_list {
+        let matches = super::super::enrichment::scan_structure_list(path)?
+            .with_column(
+                col("structure_inchikey")
+                    .str()
+                    .split(lit("-"))
+                    .list()
+                    .get(lit(0), false)
+                    .alias("parent_inchikey"),
+            )
             .join(
                 key_frame.clone().lazy(),
                 [col("parent_inchikey")],
@@ -266,8 +257,9 @@ pub(super) fn prepare_input(input: &DataFrame, structures: &[PathBuf]) -> Polars
                 JoinArgs::new(JoinType::Semi),
             )?
             .collect()?;
+        let matches = super::super::enrichment::fill_structure_smiles(matches)?;
         let keys = matches.column("parent_inchikey")?.str()?;
-        let values = matches.column("candidate_smiles")?.str()?;
+        let values = matches.column("structure_smiles")?.str()?;
         for (key, value) in keys.iter().zip(values.iter()) {
             if let (Some(key), Some(value)) = (key, value) {
                 candidates
@@ -307,51 +299,54 @@ pub(super) fn prepare_input(input: &DataFrame, structures: &[PathBuf]) -> Polars
             .as_ref()
             .and_then(|value| properties.get(value));
         let key = parent_keys[index].as_deref();
-        let matched = key.and_then(|value| candidates.get(value));
+        let matched = key
+            .and_then(connectivity)
+            .and_then(|value| candidates.get(value));
         let external: BTreeSet<String> = matched
             .into_iter()
             .flatten()
             .filter_map(|candidate| properties.get(candidate))
-            .filter(|value| value.inchikey.as_deref() == key)
+            .filter(|value| {
+                value
+                    .inchikey
+                    .as_deref()
+                    .and_then(connectivity)
+                    .zip(key.and_then(connectivity))
+                    .is_some_and(|(left, right)| left == right)
+            })
             .map(|value| value.canonical_smiles.clone())
             .collect();
-        let external_one = (external.len() == 1).then(|| external.iter().next().unwrap().clone());
-        // A prepared SMILES can have had stereochemistry removed. It is only
-        // evidence for its own prepared key, not for the original full key.
+        let external_one = external.iter().next().cloned();
         let prepared_without_raw = prepared_input && original_smiles[index].is_none();
-        let prepared_inline_verified = prepared_without_raw
-            && inline
-                .and_then(|value| value.inchikey.as_deref())
-                .zip(prepared_keys[index].as_deref())
-                .zip(original_parent_keys[index].as_deref())
-                .is_some_and(|((computed, prepared), original)| {
-                    computed == prepared
-                        && key == Some(original)
-                        && connectivity(prepared)
-                            .zip(connectivity(original))
-                            .is_some_and(|(left, right)| left == right)
-                });
         let use_external = prepared_without_raw && external_one.is_some();
         let key_conflict = !use_external
-            && !prepared_inline_verified
             && inline
                 .and_then(|value| value.inchikey.as_deref())
                 .zip(key)
-                .is_some_and(|(inline_key, expected)| inline_key != expected);
+                .is_some_and(|(inline_key, expected)| {
+                    connectivity(inline_key)
+                        .zip(connectivity(expected))
+                        .is_none_or(|(left, right)| left != right)
+                });
         let formula_conflict = (!use_external)
             && inline
                 .zip(formulas[index].as_deref())
                 .is_some_and(|(value, formula)| {
                     formula_counts(formula).is_some_and(|counts| counts != value.formula_counts)
                 });
-        let structure_conflict = external.len() > 1
-            || (!use_external
-                && inline
-                    .zip(external_one.as_ref())
-                    .is_some_and(|(value, external)| value.canonical_smiles != *external));
+        let structure_conflict = !use_external
+            && inline.zip(external_one.as_ref()).is_some_and(|(value, _)| {
+                value.inchikey.as_deref().and_then(connectivity) != key.and_then(connectivity)
+            });
         let verified = inline.filter(|value| {
             !use_external
-                && (prepared_inline_verified || key.is_none() || value.inchikey.as_deref() == key)
+                && (key.is_none()
+                    || value
+                        .inchikey
+                        .as_deref()
+                        .and_then(connectivity)
+                        .zip(key.and_then(connectivity))
+                        .is_some_and(|(left, right)| left == right))
         });
         let status = if verified.is_some() {
             "inline"

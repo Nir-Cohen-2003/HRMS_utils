@@ -17,7 +17,7 @@ Usage: hrms-build-spectral-library <input_path> [OPTIONS]
   input_path                              Raw library file or directory; in prepared mode, a Parquet file or quoted glob
   -h, --help                              Show this help
       --output PATH                       Output Parquet path (default: derived from input)
-  -p, --pubchem PATH                      Parquet with PubChem data for enrichment
+  -p, --structure-list, --structure_list PATH  CSV or Parquet with InChIKey or base_inchikey and SMILES or InChI
   -r, --raw-fragment-tolerance-ppm FLOAT  Raw fragment tolerance (default: 10)
   -n, --normalized-fragment-tolerance-ppm FLOAT  Normalized fragment tolerance (default: 5)
   -m, --molecular-ion-tolerance-ppm FLOAT Molecular ion and recovery mass tolerance (default: 5)
@@ -27,7 +27,7 @@ Usage: hrms-build-spectral-library <input_path> [OPTIONS]
       --no-deduplicate                    Skip pairwise spectrum deduplication
       --prepared-library                  Use prepared Parquet input for deduplication or recovery
       --no-clean-identifiers              Skip molecular identifier standardization
-      --pubchem-enrich-all                Enrich all rows (default: fill missing structures)
+      --enrich-all-structures             Enrich all rows (default: fill missing structures)
   -l, --log-file PATH                     Log path (default: output with .log extension)
       --include-msn                       Include MSn spectra from MGF files
   -b, --batch-size INTEGER                Rows per batch (default: 500000)
@@ -36,7 +36,6 @@ Usage: hrms-build-spectral-library <input_path> [OPTIONS]
       --compare-ms2                       Compare recovered spectra with current-run references (requires --recover-ms2)
       --reference PATH                    Prepared Parquet or raw file/directory for comparison; enables comparison and requires recovery
       --recovery-report PATH              Recovery JSON report (default: output stem plus .recovery.json; requires recovery)
-      --structures PATH                   Additional structure Parquet; repeatable, requires recovery
 ";
 
 fn absolute(path: &Path) -> Result<PathBuf, String> {
@@ -110,7 +109,7 @@ fn common_parent(files: &[PathBuf]) -> Result<PathBuf, String> {
 pub fn run(arguments: impl IntoIterator<Item = String>) -> Result<(), String> {
     let mut input = None;
     let mut output = None;
-    let mut pubchem = None;
+    let mut structure_list = None;
     let mut raw_ppm = 10.0;
     let mut normalized_ppm = 5.0;
     let mut molecular_ppm = 5.0;
@@ -120,7 +119,7 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> Result<(), String> {
     let mut deduplicate = true;
     let mut prepared = false;
     let mut clean = true;
-    let mut fill_missing = true;
+    let mut enrich_all_structures = false;
     let mut log_file = None;
     let mut includes_msn = false;
     let mut batch_size = 500_000usize;
@@ -129,7 +128,6 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> Result<(), String> {
     let mut compare = false;
     let mut reference = None;
     let mut report = None;
-    let mut structures = Vec::new();
     let mut positional_only = false;
     let mut arguments = arguments.into_iter();
     while let Some(argument) = arguments.next() {
@@ -160,7 +158,9 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> Result<(), String> {
             };
             match option {
                 "--output" => output = Some(path_value(&value()?)?),
-                "--pubchem" | "-p" => pubchem = Some(path_value(&value()?)?),
+                "--structure-list" | "--structure_list" | "-p" => {
+                    structure_list = Some(path_value(&value()?)?)
+                }
                 "--raw-fragment-tolerance-ppm" | "-r" => raw_ppm = parse_number(option, &value()?)?,
                 "--normalized-fragment-tolerance-ppm" | "-n" => {
                     normalized_ppm = parse_number(option, &value()?)?
@@ -176,11 +176,10 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> Result<(), String> {
                 "--max-cleavages" => max_cleavages = Some(parse_number::<u8>(option, &value()?)?),
                 "--reference" => reference = Some(path_value(&value()?)?),
                 "--recovery-report" => report = Some(path_value(&value()?)?),
-                "--structures" => structures.push(path_value(&value()?)?),
                 "--no-deduplicate"
                 | "--prepared-library"
                 | "--no-clean-identifiers"
-                | "--pubchem-enrich-all"
+                | "--enrich-all-structures"
                 | "--include-msn"
                 | "--recover-ms2"
                 | "--compare-ms2" => {
@@ -191,7 +190,7 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> Result<(), String> {
                         "--no-deduplicate" => deduplicate = false,
                         "--prepared-library" => prepared = true,
                         "--no-clean-identifiers" => clean = false,
-                        "--pubchem-enrich-all" => fill_missing = false,
+                        "--enrich-all-structures" => enrich_all_structures = true,
                         "--include-msn" => includes_msn = true,
                         "--recover-ms2" => recover = true,
                         "--compare-ms2" => compare = true,
@@ -208,13 +207,7 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> Result<(), String> {
     if prepared && !deduplicate && !recover {
         return Err("--prepared-library is incompatible with --no-deduplicate".into());
     }
-    if !recover
-        && (compare
-            || reference.is_some()
-            || report.is_some()
-            || !structures.is_empty()
-            || max_cleavages.is_some())
-    {
+    if !recover && (compare || reference.is_some() || report.is_some() || max_cleavages.is_some()) {
         return Err("Recovery options require --recover-ms2".into());
     }
     if !matches!(max_cleavages.unwrap_or(1), 1 | 2) {
@@ -223,11 +216,7 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> Result<(), String> {
     if batch_size == 0 {
         return Err("--batch-size must be greater than zero".into());
     }
-    for path in pubchem
-        .iter()
-        .chain(reference.iter())
-        .chain(structures.iter())
-    {
+    for path in structure_list.iter().chain(reference.iter()) {
         if !path.exists() {
             return Err(format!("Input path does not exist: {}", path.display()));
         }
@@ -362,11 +351,7 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> Result<(), String> {
         .iter()
         .map(|file| absolute(file))
         .collect::<Result<_, _>>()?;
-    for path in pubchem
-        .iter()
-        .chain(reference.iter())
-        .chain(structures.iter())
-    {
+    for path in structure_list.iter().chain(reference.iter()) {
         protected.insert(absolute(path)?);
     }
     let mut generated = vec![output.clone(), log_file.clone()];
@@ -410,7 +395,6 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> Result<(), String> {
             compare_ms2: compare || reference.is_some(),
             reference,
             report_path: report,
-            structures,
         })
     } else {
         None
@@ -426,8 +410,8 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> Result<(), String> {
         molecular_ion_tolerance_ppm: molecular_ppm,
         ms2_tolerance_ppm: ms2_ppm,
         includes_msn: includes_msn || recover,
-        pubchem_path: pubchem,
-        pubchem_fill_missing_only: fill_missing,
+        structure_list,
+        enrich_all_structures,
         min_explained_intensity: Some(minimum),
         dedup_threshold: threshold,
         deduplicate,

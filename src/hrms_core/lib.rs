@@ -29,7 +29,7 @@ fn _internal(_py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     format_readers::register(m)?;
     library::deduplication::register(m)?;
     m.add_function(wrap_pyfunction!(
-        library::enrichment::native_enrich_with_pubchem,
+        library::enrichment::native_enrich_with_structure_list,
         m
     )?)?;
     m.add_function(wrap_pyfunction!(

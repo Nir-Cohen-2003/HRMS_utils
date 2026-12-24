@@ -3,7 +3,7 @@
 mod inputs;
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::Path;
 
 use crate::chemistry::{self, ChemistryOutcome, ChemistryProperties, MsReadyOutcome};
 use crate::mass_decomposition::algorithms::MassDecomposer;
@@ -456,7 +456,7 @@ fn event_products(
 /// Recover only spectra for which the measured mass supports one distinct product identity.
 pub fn recover_batch(
     input: &DataFrame,
-    structures: &[PathBuf],
+    structure_list: Option<&Path>,
     max_cleavages: u8,
     mass_ppm: f64,
 ) -> PolarsResult<RecoveryBatch> {
@@ -465,7 +465,7 @@ pub fn recover_batch(
             "Recovery requires max_cleavages 1 or 2 and a positive finite mass tolerance".into(),
         ));
     }
-    let prepared = inputs::prepare_input(input, structures)?;
+    let prepared = inputs::prepare_input(input, structure_list)?;
     // Keep nearby repeat acquisitions together to share chemistry caches.
     // Indexed parallel iteration preserves the input order across partitions.
     const PARTITION_SIZE: usize = 512;
@@ -732,6 +732,7 @@ fn recover_partition(
             products.extend(intermediates);
         }
         let mut identities = BTreeMap::<String, (ChemistryProperties, Vec<String>)>::new();
+        let mut unkeyed_product = false;
         for product in products {
             if !product
                 .formula
@@ -754,16 +755,25 @@ fn recover_partition(
                     }
                 });
             let chosen = identity.clone().unwrap_or(product_property);
-            let key = chosen
+            let Some(key) = chosen
                 .inchikey
-                .clone()
-                .unwrap_or_else(|| chosen.canonical_smiles.clone());
+                .as_deref()
+                .and_then(inputs::connectivity)
+                .map(str::to_owned)
+            else {
+                unkeyed_product = true;
+                continue;
+            };
             let entry = identities
                 .entry(key)
                 .or_insert_with(|| (chosen, Vec::new()));
             if !entry.1.contains(&product.provenance) {
                 entry.1.push(product.provenance);
             }
+        }
+        if unkeyed_product {
+            *statuses.entry("unkeyed_product".to_owned()).or_default() += 1;
+            continue;
         }
         if identities.is_empty() {
             *statuses.entry("no_structure".to_owned()).or_default() += 1;

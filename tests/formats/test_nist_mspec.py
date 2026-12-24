@@ -81,7 +81,7 @@ def run_reader_profile(file_path: Path, use_pubchem: bool = False, pubchem_path:
                 raw_fragment_tolerance_ppm=15.0,
                 normalized_fragment_tolerance_ppm=10.0,
                 molecular_ion_tolerance_ppm=10.0,
-                pubchem_path=pubchem_path,
+                structure_list=pubchem_path,
                 logger=sys.stdout
             ).collect()
         else:

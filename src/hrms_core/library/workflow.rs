@@ -21,7 +21,6 @@ pub struct RecoveryOptions {
     pub compare_ms2: bool,
     pub reference: Option<PathBuf>,
     pub report_path: Option<PathBuf>,
-    pub structures: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -34,8 +33,8 @@ pub struct PreparationOptions {
     pub molecular_ion_tolerance_ppm: f64,
     pub ms2_tolerance_ppm: f64,
     pub includes_msn: bool,
-    pub pubchem_path: Option<PathBuf>,
-    pub pubchem_fill_missing_only: bool,
+    pub structure_list: Option<PathBuf>,
+    pub enrich_all_structures: bool,
     pub min_explained_intensity: Option<f64>,
     pub dedup_threshold: f64,
     pub deduplicate: bool,
@@ -133,7 +132,7 @@ fn check_paths(options: &PreparationOptions) -> PolarsResult<()> {
         polars_ensure!(value.is_finite() && (0.0..=1.0).contains(&value), ComputeError: "min_explained_intensity must be between 0 and 1");
     }
     let mut inputs = options.files.clone();
-    inputs.extend(options.pubchem_path.iter().cloned());
+    inputs.extend(options.structure_list.iter().cloned());
     if let Some(recovery) = &options.recovery {
         polars_ensure!((1..=2).contains(&recovery.max_cleavages), ComputeError: "max_cleavages must be 1 or 2");
         if let Some(path) = &recovery.reference {
@@ -142,7 +141,6 @@ fn check_paths(options: &PreparationOptions) -> PolarsResult<()> {
                 inputs.extend(reference_files(path)?);
             }
         }
-        inputs.extend(recovery.structures.iter().cloned());
     }
     let inputs: Vec<PathBuf> = inputs
         .iter()
@@ -371,10 +369,6 @@ fn prepare_inner(
             .slice((offset as i64, options.batch_size))
             .collect()?;
         if let Some(recovery_options) = &options.recovery {
-            let mut structures = recovery_options.structures.clone();
-            if let Some(path) = &options.pubchem_path {
-                structures.push(path.clone());
-            }
             let schema = data.schema();
             let label =
                 if schema.contains("raw_precursor_type") && schema.contains("precursor_type") {
@@ -408,7 +402,7 @@ fn prepare_inner(
             if recovery_input.height() > 0 {
                 let recovered = recovery::recover_batch(
                     &recovery_input,
-                    &structures,
+                    options.structure_list.as_deref(),
                     recovery_options.max_cleavages,
                     options.molecular_ion_tolerance_ppm,
                 )?;
@@ -427,11 +421,11 @@ fn prepare_inner(
             if options.clean_identifiers {
                 data = staging::capture_audit_smiles(data)?;
             }
-            if let Some(path) = &options.pubchem_path {
-                data = enrichment::enrich_with_pubchem(
+            if let Some(path) = &options.structure_list {
+                data = enrichment::enrich_with_structure_list(
                     data.lazy(),
                     path,
-                    options.pubchem_fill_missing_only,
+                    options.enrich_all_structures,
                 )?
                 .collect()?;
             }
@@ -615,7 +609,7 @@ fn counts(path: &Path) -> PolarsResult<PreparationResult> {
 
 #[cfg(feature = "python")]
 #[pyfunction]
-#[pyo3(signature = (files, output_path, prepared_library, raw_fragment_tolerance_ppm, normalized_fragment_tolerance_ppm, molecular_ion_tolerance_ppm, ms2_tolerance_ppm, includes_msn, pubchem_path, pubchem_fill_missing_only, min_explained_intensity, dedup_threshold, deduplicate, clean_identifiers, inchikey_changes_path, batch_size, recover_ms2, max_cleavages, compare_ms2, reference, recovery_report, structures))]
+#[pyo3(signature = (files, output_path, prepared_library, raw_fragment_tolerance_ppm, normalized_fragment_tolerance_ppm, molecular_ion_tolerance_ppm, ms2_tolerance_ppm, includes_msn, structure_list, enrich_all_structures, min_explained_intensity, dedup_threshold, deduplicate, clean_identifiers, inchikey_changes_path, batch_size, recover_ms2, max_cleavages, compare_ms2, reference, recovery_report))]
 #[allow(clippy::too_many_arguments)]
 pub fn native_prepare_library(
     py: Python<'_>,
@@ -627,8 +621,8 @@ pub fn native_prepare_library(
     molecular_ion_tolerance_ppm: f64,
     ms2_tolerance_ppm: f64,
     includes_msn: bool,
-    pubchem_path: Option<PathBuf>,
-    pubchem_fill_missing_only: bool,
+    structure_list: Option<PathBuf>,
+    enrich_all_structures: bool,
     min_explained_intensity: Option<f64>,
     dedup_threshold: f64,
     deduplicate: bool,
@@ -640,14 +634,9 @@ pub fn native_prepare_library(
     compare_ms2: bool,
     reference: Option<PathBuf>,
     recovery_report: Option<PathBuf>,
-    structures: Vec<PathBuf>,
 ) -> PyResult<(usize, usize)> {
     if !recover_ms2
-        && (max_cleavages != 1
-            || compare_ms2
-            || reference.is_some()
-            || recovery_report.is_some()
-            || !structures.is_empty())
+        && (max_cleavages != 1 || compare_ms2 || reference.is_some() || recovery_report.is_some())
     {
         return Err(pyo3::exceptions::PyValueError::new_err(
             "Recovery options require recover_ms2=True",
@@ -658,7 +647,6 @@ pub fn native_prepare_library(
         compare_ms2: compare_ms2 || reference.is_some(),
         reference,
         report_path: recovery_report,
-        structures,
     });
     let options = PreparationOptions {
         files,
@@ -669,8 +657,8 @@ pub fn native_prepare_library(
         molecular_ion_tolerance_ppm,
         ms2_tolerance_ppm,
         includes_msn,
-        pubchem_path,
-        pubchem_fill_missing_only,
+        structure_list,
+        enrich_all_structures,
         min_explained_intensity,
         dedup_threshold,
         deduplicate,

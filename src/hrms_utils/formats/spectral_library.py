@@ -13,7 +13,7 @@ from ..formula_annotation.element_table import (
 from ..hrms_core import *
 from .. import _internal
 from .._internal import (native_parse_collision_energy, native_parse_collision_energy_series, native_deduplicate_spectra, native_deduplicate_parquet,
-    native_normalize_library_plan, native_annotate_library_plan, native_process_library_batch, native_compute_precursor_formula, native_enrich_with_pubchem, native_fill_missing_inchikeys, native_infer_formulas, native_standardize_structures, native_select_output_columns,
+    native_normalize_library_plan, native_annotate_library_plan, native_process_library_batch, native_compute_precursor_formula, native_enrich_with_structure_list, native_fill_missing_inchikeys, native_infer_formulas, native_standardize_structures, native_select_output_columns,
     native_filter_invalid_entries, native_add_base_inchikey, native_normalize_ion_mode,
     native_normalize_precursor_type_strings, native_annotate_and_filter_metadata, native_fill_missing_mslevel,
     native_annotate_spectra, native_add_precursor_type_indicators, native_add_molecular_ion_info,
@@ -142,8 +142,9 @@ def process_spectral_library(
     normalized_fragment_tolerance_ppm: float = 5.0,
     molecular_ion_tolerance_ppm: float = 5.0,
     includes_MSn: bool = False,
-    pubchem_path: Path | None = None,
-    pubchem_fill_missing_only: bool = True,
+    structure_list: Path | None = None,
+    *,
+    enrich_all_structures: bool = False,
     min_explained_intensity: float | None = None,
     dedup_threshold: float = 0.99,
     deduplicate: bool = True,
@@ -152,13 +153,11 @@ def process_spectral_library(
     output_path: Path | None = None,
     logger: logging.Logger | TextIO | None = None,
     batch_size: int = 500_000,
-    *,
     recover_ms2: bool = False,
     max_cleavages: int = 1,
     compare_ms2: bool = False,
     reference: Path | None = None,
     recovery_report: Path | None = None,
-    structures: list[Path] | None = None,
     prepared_library: bool = False,
     ms2_tolerance_ppm: float = 5.0,
 ) -> pl.LazyFrame:
@@ -175,10 +174,10 @@ def process_spectral_library(
         [Path(path) for path in files], Path(output_path), prepared_library,
         raw_fragment_tolerance_ppm, normalized_fragment_tolerance_ppm,
         molecular_ion_tolerance_ppm, ms2_tolerance_ppm, includes_MSn,
-        pubchem_path, pubchem_fill_missing_only, min_explained_intensity,
+        structure_list, enrich_all_structures, min_explained_intensity,
         dedup_threshold, deduplicate, clean_identifiers, inchikey_changes_path,
         batch_size, recover_ms2, max_cleavages, compare_ms2, reference,
-        recovery_report, structures or [],
+        recovery_report,
     )
     _log(logger, f"Prepared {spectra} spectra and {molecules} structures in {output_path}")
     return native_scan_library(str(output_path))
@@ -401,10 +400,10 @@ def deduplicate_spectra(
     return result
 
 
-def _enrich_with_pubchem(
-    lf: pl.LazyFrame, pubchem_path: Path, fill_missing_only: bool = False
+def _enrich_with_structure_list(
+    lf: pl.LazyFrame, structure_list: Path, enrich_all_structures: bool = False
 ) -> pl.LazyFrame:
-    return native_enrich_with_pubchem(lf, str(pubchem_path), fill_missing_only)
+    return native_enrich_with_structure_list(lf, str(structure_list), enrich_all_structures)
 
 
 def _finish_msready_audit(audit: MsReadyAudit, logger: logging.Logger | TextIO | None) -> None:
