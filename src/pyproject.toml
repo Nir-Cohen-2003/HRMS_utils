@@ -37,7 +37,7 @@ build-backend = "maturin"
 module-name = "hrms_utils._internal"
 python-source = "."
 bindings = "pyo3"
-exclude = ["scripts/**", "tests/**","experiments/**","docs/**","results/**","ideas/**"]
+exclude = ["scripts/**", "tests/**","experiments/**","docs/**","results/**"]
 include = ["hrms_utils/msdial_console_params_negative.txt", "hrms_utils/msdial_console_params_positive.txt"]
 
 [tool.ty.src] #this project uses pyrefly, but mrimo introduces the ty type checker, which we disable

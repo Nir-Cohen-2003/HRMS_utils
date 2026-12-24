@@ -2,7 +2,7 @@
 Benchmark script to compare old vs new GPU-accelerated cosine similarity implementations.
 
 Old: experiments/fast_cosine_sim/batched_gpu.py (full pipeline: approx + exact)
-New: packages/fast_cosine_sim/ (approximate stage only, cleaner modular package)
+New: standalone fast_cosine_sim package (approximate stage only, cleaner modular package)
 
 This script compares ONLY the approximate stage timings for a fair comparison.
 
@@ -41,11 +41,6 @@ sys.path.insert(0, str(Path(__file__).parent))
 from approximate_similarity import SimilarityConfig
 from batched_gpu import build_and_write_pairs_parquet_gpu_batched
 from batched_utils import BatchedGPUConfig
-
-# Add packages to path for new implementation
-sys.path.insert(
-    0, str(Path(__file__).parent.parent.parent / "packages" / "fast_cosine_sim" / "src")
-)
 
 # New implementation imports
 from fast_cosine_sim import (
@@ -611,7 +606,7 @@ def main() -> None:
     print("=" * 100)
     print("GPU-ACCELERATED COSINE SIMILARITY BENCHMARK")
     print("=" * 100)
-    print(f"Comparing: OLD (experiments) vs NEW (packages)")
+    print(f"Comparing: OLD (experiments) vs NEW (standalone package)")
     print(f"Datasets: {', '.join(datasets_to_test)}")
     print(f"Runs per config: {args.num_runs}")
     print(f"Parameters: {SIMILARITY_PARAMS}")
