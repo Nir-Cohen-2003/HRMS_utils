@@ -17,7 +17,7 @@ Usage: hrms-build-spectral-library <input_path> [OPTIONS]
   input_path                              Raw library file or directory; in prepared mode, a Parquet file or quoted glob
   -h, --help                              Show this help
       --output PATH                       Output Parquet path (default: derived from input)
-  -p, --structure-list, --structure_list PATH  CSV or Parquet with InChIKey or base_inchikey and SMILES or InChI
+      --structure-list, --structure_list PATH  CSV or Parquet with InChIKey or base_inchikey and SMILES or InChI
   -r, --raw-fragment-tolerance-ppm FLOAT  Raw fragment tolerance (default: 10)
   -n, --normalized-fragment-tolerance-ppm FLOAT  Normalized fragment tolerance (default: 5)
   -m, --molecular-ion-tolerance-ppm FLOAT Molecular ion and recovery mass tolerance (default: 5)
@@ -158,7 +158,7 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> Result<(), String> {
             };
             match option {
                 "--output" => output = Some(path_value(&value()?)?),
-                "--structure-list" | "--structure_list" | "-p" => {
+                "--structure-list" | "--structure_list" => {
                     structure_list = Some(path_value(&value()?)?)
                 }
                 "--raw-fragment-tolerance-ppm" | "-r" => raw_ppm = parse_number(option, &value()?)?,
